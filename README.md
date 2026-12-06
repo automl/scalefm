@@ -1,4 +1,10 @@
-# ScaleFM
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/automl/scalefm/master/docs/doc_images/logo/scalefm-logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/automl/scalefm/master/docs/doc_images/logo/scalefm-logo.svg">
+    <img alt="ScaleFM" src="https://raw.githubusercontent.com/automl/scalefm/master/docs/doc_images/logo/scalefm-logo.svg" width="400">
+  </picture>
+</h1>
 
 [![PyPI version](https://img.shields.io/pypi/v/scalefm?color=informational)](https://pypi.org/project/scalefm/)
 [![Python versions](https://img.shields.io/pypi/pyversions/scalefm)](https://pypi.org/project/scalefm/)
