@@ -1,4 +1,7 @@
-# ScaleFM
+# ScaleFM { .scalefm-title }
+
+![ScaleFM](doc_images/logo/scalefm-logo.svg#only-light){ .scalefm-logo }
+![ScaleFM](doc_images/logo/scalefm-logo-dark.svg#only-dark){ .scalefm-logo }
 
 [![PyPI version](https://img.shields.io/pypi/v/scalefm?color=informational)](https://pypi.org/project/scalefm/)
 [![Python versions](https://img.shields.io/pypi/pyversions/scalefm)](https://pypi.org/project/scalefm/)

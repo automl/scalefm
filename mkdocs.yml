@@ -6,6 +6,8 @@ edit_uri: ""
 
 theme:
   name: material
+  logo: doc_images/logo/scalefm-mark-dark.svg
+  favicon: doc_images/logo/favicon.svg
   icon:
     repo: fontawesome/brands/github
   features:
@@ -22,13 +24,15 @@ theme:
     - search.highlight
     - search.share
   palette:
-    # Palette toggle for light mode
-    - scheme: default
+    # Light mode, selected by default when the system prefers light
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
       toggle:
         icon: material/weather-night
         name: Switch to dark mode
-    # Palette toggle for dark mode
-    - scheme: slate
+    # Dark mode, selected by default when the system prefers dark
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
       toggle:
         icon: material/weather-sunny
         name: Switch to light mode

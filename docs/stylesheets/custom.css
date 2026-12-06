@@ -23,3 +23,23 @@ div.doc-class > div.doc-contents > div.doc-children > div.doc-object {
   border-width: 1px;
   border-style: solid;
 } */
+
+/* Landing page: show the logo instead of the plain-text title.
+ * The h1 stays in the markup for the page title, TOC and screen readers. */
+.md-typeset h1.scalefm-title {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+}
+/* Don't set `display` on the logo: Material hides the inactive
+ * #only-light / #only-dark variant with `display: none`. */
+.md-typeset p:has(> img.scalefm-logo) {
+  text-align: center;
+  margin-bottom: 1.5em;
+}
+.md-typeset img.scalefm-logo {
+  width: 400px;
+  max-width: 100%;
+}
