@@ -33,9 +33,13 @@ div.doc-class > div.doc-contents > div.doc-children > div.doc-object {
   overflow: hidden;
   clip: rect(0 0 0 0);
 }
+/* Don't set `display` on the logo: Material hides the inactive
+ * #only-light / #only-dark variant with `display: none`. */
+.md-typeset p:has(> img.scalefm-logo) {
+  text-align: center;
+  margin-bottom: 1.5em;
+}
 .md-typeset img.scalefm-logo {
-  display: block;
   width: 400px;
   max-width: 100%;
-  margin: 0 auto 1.5em;
 }
