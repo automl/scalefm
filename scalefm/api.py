@@ -781,7 +781,7 @@ def analyze(root_directory: str | Path) -> None:
     logger.info(f"The summary has been refreshed at: {summary.summary_dir}.")
 
 
-def predict(
+def predict(  # noqa: PLR0913
     root_directory: str | Path,
     target_costs: float | Sequence[float] | None = None,
     *,
@@ -793,6 +793,7 @@ def predict(
     seed: int = 0,
     cache_dir: str | Path | None = None,
     rounded_fit: bool = False,
+    data_parameter_name: str | None = None,
 ) -> list[Prediction]:
     """Extrapolate the evaluated trials of a run to larger compute budgets.
 
@@ -835,6 +836,9 @@ def predict(
         rounded_fit: Draw the power-law fits in the parameter plots rounded to the
             search space, as steps, instead of as straight lines. The predictions
             are rounded either way.
+        data_parameter_name: The parameter that sets the amount of training data,
+            the one the run's optimizer names by default. With it `"gp_posterior"`
+            draws its candidates on the target cost, without it over the whole space.
 
     Returns:
         One [`Prediction`][scalefm.prediction.Prediction] per target budget, with its
@@ -871,6 +875,8 @@ def predict(
     prior_mean = optimizer_info.get("info", {}).get("prior_mean", "power_law")
     if prior_mean not in ("power_law", "zero"):
         prior_mean = "power_law"
+    if data_parameter_name is None:
+        data_parameter_name = optimizer_info.get("info", {}).get("data_parameter_name")
 
     trials = list(state.lock_and_read_trials().values())
     rows, curves, configs = rows_from_trials(trials)
@@ -904,6 +910,7 @@ def predict(
         seed=seed,
         cache_dir=None if cache_dir is None else Path(cache_dir),
         prior_mean=prior_mean,
+        data_parameter_name=data_parameter_name,
     )
     _save_predictions(
         root_directory,
