@@ -370,3 +370,67 @@ def test_gp_posterior_with_the_zero_prior_mean_of_the_optimizer(tmp_path: Path) 
     power_law_fit = gp.fit(**kwargs)
     assert isinstance(power_law_fit.gp.mean_module, PowerLawMean)
     assert gp._load_gp_fit(path, 12, prior_mean="zero", **load_kwargs) is None
+
+
+def test_solve_data_reaches_the_budget_from_below() -> None:
+    def cost(n_data: float) -> float:
+        return _flops(1e7, n_data)
+
+    solved = gp.solve_data(cost, 1e17, lower=1e8, upper=1e11)
+    assert solved.solved
+    assert 1e17 * (1 - 1e-4) <= cost(solved.value) <= 1e17
+
+    # Integer data is rounded down, so it stays under the budget
+    solved = gp.solve_data(cost, 1e17, lower=1e8, upper=1e11, integer=True)
+    assert solved.solved
+    assert isinstance(solved.value, int)
+    assert cost(solved.value) <= 1e17
+
+    # Out of reach in the data range: the bound nearest to the budget
+    too_small = gp.solve_data(cost, 1e20, lower=1e8, upper=1e11)
+    assert (too_small.value, too_small.solved) == (1e11, False)
+    too_large = gp.solve_data(cost, 1e14, lower=1e8, upper=1e11)
+    assert (too_large.value, too_large.solved) == (1e8, False)
+
+    # The integer lower bound isn't rounded below the range
+    at_lower = gp.solve_data(cost, 1e13, lower=1048576, upper=1e11, integer=True)
+    assert (at_lower.value, at_lower.solved) == (1048576, False)
+
+
+def test_gp_posterior_draws_its_candidates_on_the_target_cost(tmp_path: Path) -> None:
+    rows = _synthetic(n=20)
+    kwargs = {
+        "space": SPACE,
+        "configs": _configs(rows),
+        "losses": [r[2] for r in rows],
+        "cost_estimator": _flops,
+        "cache_dir": tmp_path,
+        "seed": 1,
+    }
+    target = 1e17
+    uniform = gp.fit(**kwargs)
+    _, _, uniform_info = uniform.predict(target)
+
+    band = gp.fit(**kwargs, data_parameter_name="n_data")
+    config, loss, info = band.predict(target)
+    # n_params <= target / (6 * 1e8) can reach the target in the n_data range
+    assert info.num_candidates_in_band > 10 * uniform_info.num_candidates_in_band
+    assert info.constrained
+    assert 0.9 * target <= _flops(**config) <= target
+
+    # Reproducible
+    assert band._predict_uncached(target, 0.1, 2048)[:2] == (config, loss)
+
+    # The same checkpoint serves both samplers, memoized apart
+    reloaded = gp.fit(**kwargs, data_parameter_name="n_data")
+    assert reloaded.data_parameter_name == "n_data"
+    assert reloaded.predict(target)[:2] == (config, loss)
+    reloaded_uniform = gp.fit(**kwargs)
+    assert reloaded_uniform.predict(target)[:2] == uniform.predict(target)[:2]
+    assert set(reloaded_uniform._load_pred_memo()) == {
+        (target, 0.1, 2048, 1),
+        (target, 0.1, 2048, 1, gp.FLOP_BAND_SAMPLER, "n_data"),
+    }
+
+    with pytest.raises(ValueError, match="data_parameter_name"):
+        gp.fit(**kwargs, data_parameter_name="nope").predict(2 * target)
