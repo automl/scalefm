@@ -1013,11 +1013,11 @@ def _sample_optima(
     Returns:
         The optimal inputs `(num_optima, d)` and outputs `(num_optima, 1)`.
     """
-    posterior_at_candidates = gp.posterior(candidate_set.unsqueeze(-2))
-    # samples: (num_optima, N, 1, 1) → (num_optima, N)
-    samples = (
-        posterior_at_candidates.rsample(torch.Size([num_optima])).squeeze(-1).squeeze(-1)
-    )
+    # The joint posterior over all candidates, so that each sample is one correlated
+    # path, a Thompson sample, not independent noise per candidate
+    posterior_at_candidates = gp.posterior(candidate_set)
+    # samples: (num_optima, N, 1) → (num_optima, N)
+    samples = posterior_at_candidates.rsample(torch.Size([num_optima])).squeeze(-1)
     best_idxs = samples.argmin(dim=-1)  # (num_optima,)
     optimal_inputs = candidate_set[best_idxs]  # (S, D)
     optimal_outputs = samples[torch.arange(num_optima), best_idxs].unsqueeze(-1)  # (S, 1)
