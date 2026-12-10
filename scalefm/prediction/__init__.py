@@ -125,13 +125,15 @@ def fit_and_predict(  # noqa: PLR0913
     seed: int = 0,
     cache_dir: Path | None = None,
     prior_mean: gp.PriorMean = "power_law",
+    kernel: gp.Kernel = "rbf",
     data_parameter_name: str | None = None,
 ) -> list[Prediction]:
     """Fit `predictor_type` once per target on all the rows and predict at every budget.
 
     The coarse POWER_LAW fit uses `learning_curve_rows` when there are any. GP_POSTERIOR
     fits a single GP that answers every target, and needs `space` and `cost_estimator`.
-    Its prior mean is `prior_mean`, the one the optimizer acquired the rows with, and
+    Its prior mean and kernel are `prior_mean` and `kernel`, the ones the optimizer
+    acquired the rows with, and
     it draws its candidates on the target cost when given the `data_parameter_name`,
     the parameter that sets the amount of training data.
     """
@@ -160,6 +162,7 @@ def fit_and_predict(  # noqa: PLR0913
         seed=seed,
         cache_dir=cache_dir,
         prior_mean=prior_mean,
+        kernel=kernel,
         data_parameter_name=data_parameter_name,
     )
     predictions = []
@@ -185,6 +188,7 @@ def _fit(  # noqa: PLR0913
     seed: int,
     cache_dir: Path | None,
     prior_mean: gp.PriorMean = "power_law",
+    kernel: gp.Kernel = "rbf",
     data_parameter_name: str | None = None,
 ) -> dict[Target, Any]:
     """One fit per target, a GP_POSTERIOR fit is shared by every target."""
@@ -200,6 +204,7 @@ def _fit(  # noqa: PLR0913
             cache_dir=cache_dir,
             seed=seed,
             prior_mean=prior_mean,
+            kernel=kernel,
             data_parameter_name=data_parameter_name,
         )
         return dict.fromkeys(targets, gp_fit)

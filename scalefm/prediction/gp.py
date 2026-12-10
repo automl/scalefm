@@ -388,13 +388,21 @@ def solve_data(
 #: were acquired with.
 PriorMean = Literal["power_law", "zero"]
 
+#: The kernel of the numerical HPs of the GP, the one of `BayesianOptimization.kernel`
+#: the observations were acquired with.
+Kernel = Literal["rbf", "scan"]
 
-def _model_info(*, log_y: bool, prior_mean: PriorMean = "power_law") -> dict[str, Any]:
+
+def _model_info(
+    *, log_y: bool, prior_mean: PriorMean = "power_law", kernel: Kernel = "rbf"
+) -> dict[str, Any]:
     """What a checkpoint stores of the GP model, to only load matching ones."""
     info: dict[str, Any] = {"version": GP_FIT_VERSION, "log_y": log_y}
     # Only when not the default, so the checkpoints written before it still load
     if prior_mean != "power_law":
         info["prior_mean"] = prior_mean
+    if kernel != "rbf":
+        info["kernel"] = kernel
     return info
 
 
@@ -406,11 +414,15 @@ def _train_gp(
     cost_estimator: Callable,
     log_y: bool = True,
     prior_mean: PriorMean = "power_law",
+    kernel: Kernel = "rbf",
+    seed: int | None = None,
 ) -> GPPosteriorFit:
     """Train a GP on observed configs/losses. Independent of any target_flop.
 
-    The GP is the one `BayesianOptimization` builds with `prior_mean`, see
-    `make_single_obj_gp()`.
+    The GP is the one `BayesianOptimization` builds with `prior_mean` and `kernel`, see
+    `make_single_obj_gp()`. With a `seed` the fit is reproducible: the `"scan"` kernel
+    initializes its projection randomly, and the fit restarts from random
+    hyperparameters when it fails. The global torch RNG is left as it was.
     """
     import torch
     from botorch.fit import fit_gpytorch_mll
@@ -443,19 +455,23 @@ def _train_gp(
     # kernel used by BayesianOptimization.sample_candidates. Unused by the zero mean.
     mean_params = fit_power_law_mean_params(valid_configs, valid_losses, cost_estimator)
 
-    gp = make_single_obj_gp(
-        x=x_train,
-        y=y_train,
-        encoder=encoder,
-        prior_mean=prior_mean,
-        cost_estimator=cost_estimator,
-        min_cost=mean_params.min_flops,
-        mean_slope=mean_params.slope,
-        mean_bias=mean_params.intercept,
-        log_y=log_y,
-    )
-    mll = ExactMarginalLogLikelihood(gp.likelihood, gp)
-    fit_gpytorch_mll(mll)
+    with torch.random.fork_rng(devices=[]):
+        if seed is not None:
+            torch.manual_seed(int(seed))
+        gp = make_single_obj_gp(
+            x=x_train,
+            y=y_train,
+            encoder=encoder,
+            prior_mean=prior_mean,
+            cost_estimator=cost_estimator,
+            min_cost=mean_params.min_flops,
+            mean_slope=mean_params.slope,
+            mean_bias=mean_params.intercept,
+            log_y=log_y,
+            kernel=kernel,
+        )
+        mll = ExactMarginalLogLikelihood(gp.likelihood, gp)
+        fit_gpytorch_mll(mll)
     gp.eval()
 
     return GPPosteriorFit(
@@ -505,6 +521,7 @@ def _load_gp_fit(
     cost_estimator: Callable,
     log_y: bool = True,
     prior_mean: PriorMean = "power_law",
+    kernel: Kernel = "rbf",
 ) -> GPPosteriorFit | None:
     import torch
 
@@ -518,24 +535,28 @@ def _load_gp_fit(
         if int(checkpoint["n_trials"]) != n_trials:
             return None
         if checkpoint.get("model_info") != _model_info(
-            log_y=log_y, prior_mean=prior_mean
+            log_y=log_y, prior_mean=prior_mean, kernel=kernel
         ):
             return None
 
         encoder = ConfigEncoder.from_parameters(space.searchables)
         x_train = checkpoint["x_train"]
         y_train = checkpoint["y_train"]
-        gp = make_single_obj_gp(
-            x=x_train,
-            y=y_train,
-            encoder=encoder,
-            prior_mean=prior_mean,
-            cost_estimator=cost_estimator,
-            min_cost=checkpoint["min_flops"],
-            mean_slope=checkpoint["mean_slope"],
-            mean_bias=checkpoint["mean_bias"],
-            log_y=log_y,
-        )
+        # The random init of the "scan" kernel is overwritten by the state dict, so it
+        # needn't draw from the global RNG
+        with torch.random.fork_rng(devices=[]):
+            gp = make_single_obj_gp(
+                x=x_train,
+                y=y_train,
+                encoder=encoder,
+                prior_mean=prior_mean,
+                cost_estimator=cost_estimator,
+                min_cost=checkpoint["min_flops"],
+                mean_slope=checkpoint["mean_slope"],
+                mean_bias=checkpoint["mean_bias"],
+                log_y=log_y,
+                kernel=kernel,
+            )
         gp.load_state_dict(checkpoint["gp_state_dict"])
         gp.eval()
 
@@ -557,7 +578,7 @@ def _load_gp_fit(
         return None
 
 
-def fit_gp_posterior(
+def fit_gp_posterior(  # noqa: PLR0913
     *,
     space: Any,
     configs: list[dict[str, Any]],
@@ -568,12 +589,14 @@ def fit_gp_posterior(
     seed: int | None = None,
     log_y: bool = True,
     prior_mean: PriorMean = "power_law",
+    kernel: Kernel = "rbf",
     data_parameter_name: str | None = None,
 ) -> GPPosteriorFit:
     """Fit (or load from cache) a GP posterior over `configs`/`losses`.
 
-    `log_y` is handed to `make_default_single_obj_gp()`, see there. `prior_mean` is the
-    one the optimizer acquired the observations with, see `make_single_obj_gp()`.
+    `log_y` is handed to `make_default_single_obj_gp()`, see there. `prior_mean` and
+    `kernel` are the ones the optimizer acquired the observations with, see
+    `make_single_obj_gp()`; a checkpoint only loads with the same ones.
     `data_parameter_name` is the parameter that sets the amount of training data,
     with it the candidates of `.predict()` are drawn on the target cost. It only
     affects predictions, so checkpoints load whichever it is.
@@ -598,6 +621,7 @@ def fit_gp_posterior(
             cost_estimator=cost_estimator,
             log_y=log_y,
             prior_mean=prior_mean,
+            kernel=kernel,
         )
         if cached is not None:
             cached.seed = seed
@@ -611,13 +635,18 @@ def fit_gp_posterior(
         cost_estimator=cost_estimator,
         log_y=log_y,
         prior_mean=prior_mean,
+        kernel=kernel,
+        seed=seed,
     )
 
     fit.seed = seed
     fit.data_parameter_name = data_parameter_name
     if cache_path is not None:
         _save_gp_fit(
-            cache_path, n_trials, fit, _model_info(log_y=log_y, prior_mean=prior_mean)
+            cache_path,
+            n_trials,
+            fit,
+            _model_info(log_y=log_y, prior_mean=prior_mean, kernel=kernel),
         )
         # A memo of an earlier fit at this path would no longer match the new fit
         gp_pred_cache_path(cache_path).unlink(missing_ok=True)
@@ -625,7 +654,7 @@ def fit_gp_posterior(
     return fit
 
 
-def fit(
+def fit(  # noqa: PLR0913
     *,
     space: Any,
     configs: list[dict[str, Any]],
@@ -636,6 +665,7 @@ def fit(
     override: bool = False,
     log_y: bool = True,
     prior_mean: PriorMean = "power_law",
+    kernel: Kernel = "rbf",
     data_parameter_name: str | None = None,
 ) -> GPPosteriorFit:
     """`fit_gp_posterior` with its checkpoint at `gp_cache_path(cache_dir, len(configs))`.
@@ -653,6 +683,7 @@ def fit(
         override=override,
         log_y=log_y,
         prior_mean=prior_mean,
+        kernel=kernel,
         data_parameter_name=data_parameter_name,
     )
 

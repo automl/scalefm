@@ -870,11 +870,15 @@ def predict(  # noqa: PLR0913
         predictor = optimizer_info.get("derived", {}).get("predictor", "power_law")
 
     predictor_type = get_predictor_type(predictor)
-    # The GP posterior models the trials with the prior mean of the GP that acquired
-    # them, the power law in the cost unless the optimizer recorded another
+    # The GP posterior models the trials with the prior mean and kernel of the GP that
+    # acquired them, the power law in the cost and the "rbf" kernel unless the
+    # optimizer recorded others
     prior_mean = optimizer_info.get("info", {}).get("prior_mean", "power_law")
     if prior_mean not in ("power_law", "zero"):
         prior_mean = "power_law"
+    kernel = optimizer_info.get("info", {}).get("kernel", "rbf")
+    if kernel not in ("rbf", "scan"):
+        kernel = "rbf"
     if data_parameter_name is None:
         data_parameter_name = optimizer_info.get("info", {}).get("data_parameter_name")
 
@@ -910,6 +914,7 @@ def predict(  # noqa: PLR0913
         seed=seed,
         cache_dir=None if cache_dir is None else Path(cache_dir),
         prior_mean=prior_mean,
+        kernel=kernel,
         data_parameter_name=data_parameter_name,
     )
     _save_predictions(
