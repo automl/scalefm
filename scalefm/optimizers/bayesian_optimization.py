@@ -97,6 +97,13 @@ class BayesianOptimization(ScalingOptimizer):
     it only. It may lie beyond `max_cost_per_config`, the max cost per config, to
     extrapolate to."""
 
+    cost_weighted: bool = True
+    """Whether the `"IT-SCAN-JES"` acquisition divides its information gain by the
+    normalized log cost of a config, `IG / c_norm`, which favors cheap configs. Without
+    it the acquisition is the information gain alone, the cost then only capping the
+    configs through the `budget_schedule` and `max_cost_per_config`. Only
+    `"IT-SCAN-JES"` weighs by the cost like this, so turning it off needs it."""
+
     log_y: bool = True
     """Whether the GP with the power law prior mean in the cost models the log of the
     objective."""
@@ -269,6 +276,12 @@ class BayesianOptimization(ScalingOptimizer):
             raise ValueError(
                 f"Unknown budget_schedule {self.budget_schedule!r}, choose one of"
                 f" {list(schedules)}."
+            )
+        if not self.cost_weighted and self.acquisition_func_type != "IT-SCAN-JES":
+            # Other acquisitions have no such cost weighting, it would be ignored
+            raise ValueError(
+                "`cost_weighted=False` turns off the cost weighting of the"
+                f" 'IT-SCAN-JES' acquisition, not of {self.acquisition_func_type!r}."
             )
         if isinstance(self.space, PipelineSpace):
             converted_space = convert_scalefm_to_classic_search_space(self.space)
@@ -834,7 +847,8 @@ class BayesianOptimization(ScalingOptimizer):
                 model=gp,
                 optimal_inputs=optimal_inputs,
                 optimal_outputs=optimal_outputs,
-                log_cost=log_cost,
+                # Without a cost the acquisition is the information gain alone
+                log_cost=log_cost if self.cost_weighted else None,
                 c_min_log=space_min_log,
                 c_max_log=c_max_log,
             )

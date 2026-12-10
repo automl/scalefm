@@ -70,6 +70,7 @@ def _bo(  # noqa: C901, PLR0912
     prior_mean: Literal["power_law", "zero"] = "power_law",
     kernel: Literal["rbf", "scan"] = "rbf",
     target_cost: float | None = None,
+    cost_weighted: bool = True,
 ) -> BayesianOptimization:
     """Initialise the BO loop.
 
@@ -102,6 +103,9 @@ def _bo(  # noqa: C901, PLR0912
             budget, see `BayesianOptimization.budget_schedule`.
         target_cost: The cost the `"IT-SCAN-JES"` acquisition samples the optima
             around, which it needs.
+        cost_weighted: Whether the `"IT-SCAN-JES"` acquisition divides its information
+            gain by the normalized log cost of a config, see
+            `BayesianOptimization.cost_weighted`.
 
     Raises:
         ValueError: if initial_design_size < 1
@@ -167,6 +171,7 @@ def _bo(  # noqa: C901, PLR0912
         budget_schedule=budget_schedule,
         kernel=kernel,
         target_cost=target_cost,
+        cost_weighted=cost_weighted,
     )
 
 
@@ -430,6 +435,7 @@ def bayesian_optimization(
     prior_mean: Literal["power_law", "zero"] = "power_law",
     kernel: Literal["rbf", "scan"] = "rbf",
     target_cost: float | None = None,
+    cost_weighted: bool = True,
     sample_prior_first: bool = False,
 ) -> BayesianOptimization:
     """Models the relation between hyperparameters in your `pipeline_space`
@@ -494,6 +500,9 @@ def bayesian_optimization(
         sample_prior_first: Whether the first config is the center of the space.
         target_cost: The cost the `"IT-SCAN-JES"` acquisition samples the optima
             around, which it needs.
+        cost_weighted: Whether the `"IT-SCAN-JES"` acquisition divides its information
+            gain by the normalized log cost of a config, see
+            `BayesianOptimization.cost_weighted`.
     """
     if isinstance(pipeline_space, PipelineSpace):
         converted_space = convert_scalefm_to_classic_search_space(pipeline_space)
@@ -547,6 +556,7 @@ def bayesian_optimization(
         kernel=kernel,
         budget_schedule=budget_schedule,
         target_cost=target_cost,
+        cost_weighted=cost_weighted,
     )
 
 

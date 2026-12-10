@@ -372,6 +372,64 @@ def test_gp_posterior_with_the_zero_prior_mean_of_the_optimizer(tmp_path: Path) 
     assert gp._load_gp_fit(path, 12, prior_mean="zero", **load_kwargs) is None
 
 
+def test_gp_posterior_with_the_scan_kernel_of_the_optimizer(tmp_path: Path) -> None:
+    from scalefm.optimizers.models.gp import ScanKernel
+
+    rows = _synthetic(n=12)
+    kwargs = {
+        "space": SPACE,
+        "configs": _configs(rows),
+        "losses": [r[2] for r in rows],
+        "cost_estimator": _flops,
+        "cache_dir": tmp_path,
+        "seed": 1,
+    }
+    fit = gp.fit(**kwargs, kernel="scan")
+    assert isinstance(fit.gp.covar_module, ScanKernel)
+
+    # The checkpoint of one kernel never loads as the other
+    path = gp.gp_cache_path(tmp_path, 12)
+    load_kwargs = {"space": SPACE, "cost_estimator": _flops}
+    assert gp._load_gp_fit(path, 12, **load_kwargs) is None
+    reloaded = gp._load_gp_fit(path, 12, kernel="scan", **load_kwargs)
+    assert reloaded is not None
+    assert isinstance(reloaded.gp.covar_module, ScanKernel)
+    target = 1e17
+    reloaded.seed = 1
+    assert reloaded.predict(target)[1] == pytest.approx(fit.predict(target)[1])
+
+    # Refitting with the "rbf" kernel replaces it
+    rbf_fit = gp.fit(**kwargs)
+    assert not isinstance(rbf_fit.gp.covar_module, ScanKernel)
+    assert gp._load_gp_fit(path, 12, kernel="scan", **load_kwargs) is None
+
+
+def test_gp_posterior_scan_kernel_fit_is_reproducible_per_seed() -> None:
+    import torch
+
+    rows = _synthetic(n=12)
+    kwargs = {
+        "space": SPACE,
+        "configs": _configs(rows),
+        "losses": [r[2] for r in rows],
+        "cost_estimator": _flops,
+        "kernel": "scan",
+    }
+    # The random init of the projection is seeded by the study seed, not taken from
+    # the global RNG, which is left as it was
+    torch.manual_seed(0)
+    first = gp.fit(**kwargs, seed=1)
+    after_first = torch.rand(1)
+    torch.manual_seed(123)
+    second = gp.fit(**kwargs, seed=1)
+    torch.manual_seed(0)
+    assert torch.equal(torch.rand(1), after_first)
+
+    first_projection = first.gp.covar_module.projection.detach()
+    assert torch.allclose(first_projection, second.gp.covar_module.projection.detach())
+    assert first.predict(1e17)[1] == pytest.approx(second.predict(1e17)[1])
+
+
 def test_solve_data_reaches_the_budget_from_below() -> None:
     def cost(n_data: float) -> float:
         return _flops(1e7, n_data)

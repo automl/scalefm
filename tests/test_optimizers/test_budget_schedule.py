@@ -235,6 +235,49 @@ def test_modified_jes_cost_term_spans_the_cheapest_config_to_the_max_cost(
     assert all(b == pytest.approx((0.0, 4.0)) for b in bounds)
 
 
+@pytest.mark.parametrize("cost_weighted", [True, False])
+def test_modified_jes_weighs_by_the_cost_only_when_cost_weighted(
+    cost_weighted: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log_costs: list[LogCost | None] = []
+
+    class Spy(CostWeightedModifiedJES):
+        def __init__(self, *args, log_cost: LogCost | None, **kwargs):
+            log_costs.append(log_cost)
+            super().__init__(*args, log_cost=log_cost, **kwargs)
+
+    monkeypatch.setattr(information_theoretic, "CostWeightedModifiedJES", Spy)
+    torch.manual_seed(0)
+    optimizer = _optimizer(
+        "left_budget_contraction",
+        max_cost=1e4,
+        acquisition_func_type="IT-SCAN-JES",
+        target_cost=1e5,
+        cost_weighted=cost_weighted,
+    )
+    assert optimizer.cost_weighted is cost_weighted
+    budget_info = BudgetInfo(worker_cost_to_spend=1e5)
+    trials: dict[str, Trial] = {}
+    for _ in range(5):
+        sampled = optimizer(trials, budget_info)
+        trials[sampled.id] = _trial(sampled)
+        # The budget schedule still caps the configs without the cost weighting
+        assert _cost(**sampled.config) <= 1e4
+
+    assert log_costs
+    if cost_weighted:
+        assert all(isinstance(log_cost, LogCost) for log_cost in log_costs)
+    else:
+        assert all(log_cost is None for log_cost in log_costs)
+
+
+def test_turning_off_the_cost_weighting_needs_the_modified_jes() -> None:
+    with pytest.raises(ValueError, match="cost_weighted"):
+        _optimizer(
+            "left_budget_contraction", acquisition_func_type="EI", cost_weighted=False
+        )
+
+
 @pytest.mark.parametrize("max_cost", [1e3, None])
 def test_constraint_margin_stays_below_both_caps(max_cost: float | None) -> None:
     # The cap of the round, or else `max_cost_per_config` = 1e4, applies
