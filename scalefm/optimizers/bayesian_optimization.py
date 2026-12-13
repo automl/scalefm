@@ -140,6 +140,10 @@ class BayesianOptimization(ScalingOptimizer):
     `BudgetExhaustedError` and the worker stops.
     """
 
+    epsilon: float = 0.2
+    """The probability that a config after the initial design is sampled uniformly at
+    random, under the same constraints, instead of from the GP. `0` turns it off."""
+
     def get_constraint_func(
         self, max_cost: float | None = None, *, margin: float = 0.0
     ) -> Callable[[Mapping[str, Any]], float] | None:
@@ -276,6 +280,10 @@ class BayesianOptimization(ScalingOptimizer):
             raise ValueError(
                 f"Unknown budget_schedule {self.budget_schedule!r}, choose one of"
                 f" {list(schedules)}."
+            )
+        if not 0.0 <= self.epsilon <= 1.0:
+            raise ValueError(
+                f"`epsilon` is a probability and must lie in [0, 1], got {self.epsilon}."
             )
         if not self.cost_weighted and self.acquisition_func_type != "IT-SCAN-JES":
             # Other acquisitions have no such cost weighting, it would be ignored
@@ -612,6 +620,28 @@ class BayesianOptimization(ScalingOptimizer):
             if len(sampled_configs) >= n_to_sample:
                 return sampled_configs[0] if n is None else sampled_configs
 
+        # Each config after the initial design is random with probability `epsilon`,
+        # under the same constraints as the GP's
+        n_random = int(
+            (torch.rand(n_to_sample - len(sampled_configs)) < self.epsilon).sum()
+        )
+        if n_random:
+            logger.info(
+                f"Sampling {n_random} config(s) at random (epsilon={self.epsilon})."
+            )
+            random_configs = _random_configs(
+                parameters, self.encoder, n_random, constraints_func
+            )
+            for config in random_configs:
+                config.update(self.space.constants)
+                config.update(fidelity_upper)
+            sampled_configs.extend(
+                SampledConfig(id=config_id, config=config)
+                for config_id, config in zip(id_generator, random_configs, strict=False)
+            )
+            if len(sampled_configs) >= n_to_sample:
+                return sampled_configs[0] if n is None else sampled_configs
+
         # Otherwise, we encode trials and setup to fit and acquire from a GP
         data, encoder = encode_trials_for_gp(
             trials,
@@ -902,14 +932,8 @@ class BayesianOptimization(ScalingOptimizer):
                     f"{len(infeasible)} acquired config(s) violate the constraints,"
                     " replacing them with random feasible configs."
                 )
-                replacements = make_initial_design(
-                    parameters=parameters,
-                    encoder=encoder,
-                    sampler="uniform",
-                    sample_size=len(infeasible),
-                    sample_prior_first=False,
-                    constraints_func=constraints_func,
-                    oversampling_factor=INITIAL_DESIGN_OVERSAMPLING_FACTOR,
+                replacements = _random_configs(
+                    parameters, encoder, len(infeasible), constraints_func
                 )
                 for i, replacement in zip(infeasible, replacements, strict=True):
                     configs[i] = replacement
@@ -945,6 +969,26 @@ class BayesianOptimization(ScalingOptimizer):
             )
             for i, (config, result) in enumerate(external_evaluations, start=first_id)
         ]
+
+
+def _random_configs(
+    parameters: Mapping[str, Any],
+    encoder: ConfigEncoder,
+    n: int,
+    constraints_func: Callable[[Mapping[str, Any]], float] | None,
+) -> list[dict[str, Any]]:
+    """`n` configs sampled uniformly at random that satisfy the constraints, as in the
+    initial design.
+    """
+    return make_initial_design(
+        parameters=parameters,
+        encoder=encoder,
+        sampler="uniform",
+        sample_size=n,
+        sample_prior_first=False,
+        constraints_func=constraints_func,
+        oversampling_factor=INITIAL_DESIGN_OVERSAMPLING_FACTOR,
+    )
 
 
 def _feasible_candidates(

@@ -71,6 +71,7 @@ def _bo(  # noqa: C901, PLR0912
     kernel: Literal["rbf", "scan"] = "rbf",
     target_cost: float | None = None,
     cost_weighted: bool = True,
+    epsilon: float = 0.2,
 ) -> BayesianOptimization:
     """Initialise the BO loop.
 
@@ -106,6 +107,9 @@ def _bo(  # noqa: C901, PLR0912
         cost_weighted: Whether the `"IT-SCAN-JES"` acquisition divides its information
             gain by the normalized log cost of a config, see
             `BayesianOptimization.cost_weighted`.
+        epsilon: The probability that a config after the initial design is sampled
+            uniformly at random, under the same constraints, instead of from the GP.
+            `0` turns it off.
 
     Raises:
         ValueError: if initial_design_size < 1
@@ -172,6 +176,7 @@ def _bo(  # noqa: C901, PLR0912
         kernel=kernel,
         target_cost=target_cost,
         cost_weighted=cost_weighted,
+        epsilon=epsilon,
     )
 
 
@@ -436,6 +441,7 @@ def bayesian_optimization(
     kernel: Literal["rbf", "scan"] = "rbf",
     target_cost: float | None = None,
     cost_weighted: bool = True,
+    epsilon: float = 0.2,
     sample_prior_first: bool = False,
 ) -> BayesianOptimization:
     """Models the relation between hyperparameters in your `pipeline_space`
@@ -503,6 +509,9 @@ def bayesian_optimization(
         cost_weighted: Whether the `"IT-SCAN-JES"` acquisition divides its information
             gain by the normalized log cost of a config, see
             `BayesianOptimization.cost_weighted`.
+        epsilon: The probability that a config after the initial design is sampled
+            uniformly at random, under the same constraints, instead of from the GP.
+            `0` turns it off.
     """
     if isinstance(pipeline_space, PipelineSpace):
         converted_space = convert_scalefm_to_classic_search_space(pipeline_space)
@@ -557,6 +566,7 @@ def bayesian_optimization(
         budget_schedule=budget_schedule,
         target_cost=target_cost,
         cost_weighted=cost_weighted,
+        epsilon=epsilon,
     )
 
 

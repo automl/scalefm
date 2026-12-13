@@ -72,6 +72,8 @@ def _optimizer(schedule: str, *, max_cost: float | None = 1e6, **kwargs):
         num_restarts=2,
         n_initial_start_points=32,
         budget_schedule=schedule,
+        # The GP path every round, unless a test asks for random configs
+        epsilon=kwargs.pop("epsilon", 0.0),
         **kwargs,
     )
     optimizer.set_cost_estimator(_cost, max_cost_per_config=max_cost)
@@ -152,6 +154,27 @@ def test_sampled_configs_stay_under_the_schedule_cap(schedule: str) -> None:
         spent = sum(_cost(**t.config) for t in trials.values())
         cap = optimizer._schedule_cap(
             spent, 8e6, is_initial_design=len(trials) < optimizer.n_initial_design
+        )
+        sampled = optimizer(trials, budget_info)
+        assert _cost(**sampled.config) <= cap
+        trials[sampled.id] = _trial(sampled)
+
+
+def test_random_configs_stay_under_the_schedule_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def no_gp(*args, **kwargs):
+        raise AssertionError("The GP is fitted although every config is random")
+
+    monkeypatch.setattr(bo_module, "fit_and_acquire_from_gp", no_gp)
+    torch.manual_seed(0)
+    optimizer = _optimizer("left_budget_contraction", max_cost=1e4, epsilon=1.0)
+    budget_info = BudgetInfo(worker_cost_to_spend=8e4)
+    trials: dict[str, Trial] = {}
+    for _ in range(8):
+        spent = sum(_cost(**t.config) for t in trials.values())
+        cap = optimizer._schedule_cap(
+            spent, 8e4, is_initial_design=len(trials) < optimizer.n_initial_design
         )
         sampled = optimizer(trials, budget_info)
         assert _cost(**sampled.config) <= cap
