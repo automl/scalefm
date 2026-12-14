@@ -96,13 +96,92 @@ class CostWeightedModifiedJES(AcquisitionFunction):
         if self.log_cost is None or abs(self.c_max_log - self.c_min_log) < 1e-8:
             return ig
 
-        # Without gradient, the cost is a black box of the config
-        x_first = X[..., 0, :]  # (batch, D)
-        log_c = self.log_cost.evaluate(x_first.reshape(-1, x_first.shape[-1]))
-        log_c = log_c.view(x_first.shape[:-1])  # (batch,)
-
-        c_norm = ((log_c - self.c_min_log) / (self.c_max_log - self.c_min_log)).clamp(
-            min=self.epsilon
+        return ig / _normalized_log_cost(
+            X, self.log_cost, self.c_min_log, self.c_max_log, self.epsilon
         )
 
-        return ig / c_norm
+
+class CostWeightedModifiedMES(AcquisitionFunction):
+    """Modified MES (GIBBON) with the normalized log-cost weighting of
+    `CostWeightedModifiedJES`.
+
+    alpha(λ) = IG(λ) / c_norm(λ)
+
+    with `IG` the GIBBON lower bound of the information gain about the minimum value
+    `y*`, `qLowerBoundMaxValueEntropy`. The minimum values `y*` are sampled at
+    C_target, over a candidate set restricted to configs near C_target; unlike
+    botorch's default, the training inputs are not added to it, so `y*` stays the
+    minimum at C_target.
+    """
+
+    def __init__(
+        self,
+        model: GPyTorchModel,
+        candidate_set: Tensor,
+        log_cost: LogCost | None,
+        c_min_log: float,
+        c_max_log: float,
+        epsilon: float = 1e-4,
+    ) -> None:
+        """Initialize the acquisition.
+
+        Args:
+            model: The GP of the objective.
+            candidate_set: The (encoded) candidates `(N, D)` near C_target to sample
+                the minimum values over.
+            log_cost: The `log10` cost of encoded configs, `None` for no cost
+                weighting.
+            c_min_log: The `log10` of the smallest cost, `C_min`.
+            c_max_log: The `log10` of the largest cost, `C_max`.
+            epsilon: Lower bound of `c_norm`.
+        """
+        from botorch.acquisition.max_value_entropy_search import (
+            qLowerBoundMaxValueEntropy,
+        )
+
+        super().__init__(model=model)  # type: ignore[arg-type]
+        self.gibbon = qLowerBoundMaxValueEntropy(
+            model=model,
+            candidate_set=candidate_set,
+            maximize=False,
+            # Empty, else botorch adds the training inputs, of any cost, to the
+            # candidates the minimum values are sampled over
+            train_inputs=candidate_set[:0],
+        )
+        self.log_cost = log_cost
+        self.c_min_log = c_min_log
+        self.c_max_log = c_max_log
+        self.epsilon = epsilon
+
+    def forward(self, X: Tensor) -> Tensor:
+        """Evaluate the acquisition function.
+
+        Args:
+            X: (batch, q, D) — typically q=1 during joint optimization.
+
+        Returns:
+            Tensor of shape (batch,).
+        """
+        ig = self.gibbon(X).clamp(min=0.0)  # (batch,)
+
+        if self.log_cost is None or abs(self.c_max_log - self.c_min_log) < 1e-8:
+            return ig
+
+        return ig / _normalized_log_cost(
+            X, self.log_cost, self.c_min_log, self.c_max_log, self.epsilon
+        )
+
+
+def _normalized_log_cost(
+    X: Tensor, log_cost: LogCost, c_min_log: float, c_max_log: float, epsilon: float
+) -> Tensor:
+    """`c_norm` of the first config of each q-batch of `X` `(batch, q, D)`, shape
+    `(batch,)`: its `log10` cost normalized to `[c_min_log, c_max_log]`, clamped below
+    at `epsilon`.
+    """
+    # Without gradient, the cost is a black box of the config
+    x_first = X[..., 0, :]  # (batch, D)
+    log_c = log_cost.evaluate(x_first.reshape(-1, x_first.shape[-1]))
+    log_c = log_c.view(x_first.shape[:-1])  # (batch,)
+
+    return ((log_c - c_min_log) / (c_max_log - c_min_log)).clamp(min=epsilon)
