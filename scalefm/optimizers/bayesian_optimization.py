@@ -51,6 +51,10 @@ INITIAL_DESIGN_OVERSAMPLING_FACTOR = 40
 #: The fraction of the cost caps the acquisition is optimized below.
 ACQUISITION_COST_MARGIN = 1e-3
 
+#: The ScAn acquisitions: they sample the optima at `target_cost`, weigh the information
+#: gain by the normalized log cost and extrapolate with the GP posterior.
+SCAN_ACQUISITIONS = ("IT-SCAN-JES", "IT-SCAN-MES")
+
 
 @dataclass
 class BayesianOptimization(ScalingOptimizer):
@@ -90,19 +94,25 @@ class BayesianOptimization(ScalingOptimizer):
 
     constraints_func: Callable[[Mapping[str, Any]], float] | None = None
 
-    acquisition_func_type: Literal["EI", "IT-JES", "IT-MES", "IT-SCAN-JES"] = "EI"
+    acquisition_func_type: Literal[
+        "EI", "IT-JES", "IT-MES", "IT-SCAN-JES", "IT-SCAN-MES"
+    ] = "EI"
+    """`"IT-SCAN-JES"` and `"IT-SCAN-MES"` are JES and MES (GIBBON) with the optima,
+    respectively the minimum values, sampled at `target_cost` and the cost weighting
+    of `cost_weighted`, see `SCAN_ACQUISITIONS`."""
     cost_estimator: CostEstimator | None = None
     target_cost: float | None = None
-    """The cost the `"IT-SCAN-JES"` acquisition samples the optima around, used by
-    it only. It may lie beyond `max_cost_per_config`, the max cost per config, to
-    extrapolate to."""
+    """The cost the ScAn acquisitions (`"IT-SCAN-JES"`, `"IT-SCAN-MES"`) sample the
+    optima around, used by them only. It may lie beyond `max_cost_per_config`, the max
+    cost per config, to extrapolate to."""
 
     cost_weighted: bool = True
-    """Whether the `"IT-SCAN-JES"` acquisition divides its information gain by the
-    normalized log cost of a config, `IG / c_norm`, which favors cheap configs. Without
-    it the acquisition is the information gain alone, the cost then only capping the
-    configs through the `budget_schedule` and `max_cost_per_config`. Only
-    `"IT-SCAN-JES"` weighs by the cost like this, so turning it off needs it."""
+    """Whether the ScAn acquisitions (`"IT-SCAN-JES"`, `"IT-SCAN-MES"`) divide their
+    information gain by the normalized log cost of a config, `IG / c_norm`, which
+    favors cheap configs. Without it the acquisition is the information gain alone, the
+    cost then only capping the configs through the `budget_schedule` and
+    `max_cost_per_config`. Only the ScAn acquisitions weigh by the cost like this, so
+    turning it off needs one of them."""
 
     log_y: bool = True
     """Whether the GP with the power law prior mean in the cost models the log of the
@@ -263,7 +273,9 @@ class BayesianOptimization(ScalingOptimizer):
         other acquisitions fit a power law, as other scaling optimizers do.
         """
         return (
-            "gp_posterior" if self.acquisition_func_type == "IT-SCAN-JES" else "power_law"
+            "gp_posterior"
+            if self.acquisition_func_type in SCAN_ACQUISITIONS
+            else "power_law"
         )
 
     def _cost_estimator_with_constants(self) -> Callable[..., float] | None:
@@ -285,11 +297,12 @@ class BayesianOptimization(ScalingOptimizer):
             raise ValueError(
                 f"`epsilon` is a probability and must lie in [0, 1], got {self.epsilon}."
             )
-        if not self.cost_weighted and self.acquisition_func_type != "IT-SCAN-JES":
+        if not self.cost_weighted and self.acquisition_func_type not in SCAN_ACQUISITIONS:
             # Other acquisitions have no such cost weighting, it would be ignored
             raise ValueError(
-                "`cost_weighted=False` turns off the cost weighting of the"
-                f" 'IT-SCAN-JES' acquisition, not of {self.acquisition_func_type!r}."
+                "`cost_weighted=False` turns off the cost weighting of the ScAn"
+                f" acquisitions {list(SCAN_ACQUISITIONS)}, not of"
+                f" {self.acquisition_func_type!r}."
             )
         if isinstance(self.space, PipelineSpace):
             converted_space = convert_scalefm_to_classic_search_space(self.space)
@@ -816,9 +829,10 @@ class BayesianOptimization(ScalingOptimizer):
                 candidate_set=candidate_set,
                 maximize=False,
             )
-        elif self.acquisition_func_type == "IT-SCAN-JES":
+        elif self.acquisition_func_type in SCAN_ACQUISITIONS:
             from scalefm.optimizers.acquisition.information_theoretic import (
                 CostWeightedModifiedJES,
+                CostWeightedModifiedMES,
             )
 
             lower = [domain.lower for domain in encoder.domains]
@@ -830,8 +844,8 @@ class BayesianOptimization(ScalingOptimizer):
             target_cost = self.target_cost
             if target_cost is None:
                 raise ValueError(
-                    "The 'IT-SCAN-JES' acquisition needs `target_cost`, the cost"
-                    " it samples the optima around."
+                    f"The {self.acquisition_func_type!r} acquisition needs"
+                    " `target_cost`, the cost it samples the optima around."
                 )
             assert cost_estimator is not None
             log_cost = LogCost(encoder, cost_estimator)
@@ -852,15 +866,6 @@ class BayesianOptimization(ScalingOptimizer):
                 bounds, log_cost, target_cost, user_constraints_func
             )
 
-            # Sample S posterior paths over the C_target-filtered candidate set
-            # and take the argmin of each path to get fantasy optima at C_target.
-            optimal_inputs, optimal_outputs = _sample_optima(
-                gp, candidate_set, num_optima=4
-            )
-
-            if torch.isnan(optimal_inputs).any() or torch.isnan(optimal_outputs).any():
-                raise ValueError("NaN in modified-JES optimal samples")
-
             # Fixed bounds for the normalized cost term, so it doesn't move with
             # the costs observed so far. The low end is the cheapest config of the
             # space, under it `c_norm` is clamped at its epsilon and every config
@@ -873,15 +878,39 @@ class BayesianOptimization(ScalingOptimizer):
                 if self.max_cost_per_config is not None
                 else space_max_log
             )
-            acquisition = CostWeightedModifiedJES(
-                model=gp,
-                optimal_inputs=optimal_inputs,
-                optimal_outputs=optimal_outputs,
-                # Without a cost the acquisition is the information gain alone
-                log_cost=log_cost if self.cost_weighted else None,
-                c_min_log=space_min_log,
-                c_max_log=c_max_log,
-            )
+            # Without a cost the acquisition is the information gain alone
+            weighting_log_cost = log_cost if self.cost_weighted else None
+            if self.acquisition_func_type == "IT-SCAN-JES":
+                # Sample S posterior paths over the C_target-filtered candidate set
+                # and take the argmin of each path to get fantasy optima at C_target.
+                optimal_inputs, optimal_outputs = _sample_optima(
+                    gp, candidate_set, num_optima=4
+                )
+
+                if (
+                    torch.isnan(optimal_inputs).any()
+                    or torch.isnan(optimal_outputs).any()
+                ):
+                    raise ValueError("NaN in modified-JES optimal samples")
+
+                acquisition = CostWeightedModifiedJES(
+                    model=gp,
+                    optimal_inputs=optimal_inputs,
+                    optimal_outputs=optimal_outputs,
+                    log_cost=weighting_log_cost,
+                    c_min_log=space_min_log,
+                    c_max_log=c_max_log,
+                )
+            else:
+                # The minimum values are sampled over the C_target-filtered
+                # candidate set, so they are the minimum at C_target
+                acquisition = CostWeightedModifiedMES(
+                    model=gp,
+                    candidate_set=candidate_set,
+                    log_cost=weighting_log_cost,
+                    c_min_log=space_min_log,
+                    c_max_log=c_max_log,
+                )
         else:
             raise NotImplementedError(
                 "Acquisition function not supported for single objective optimization."
@@ -909,7 +938,7 @@ class BayesianOptimization(ScalingOptimizer):
             costs=data.cost
             if (
                 self.cost_aware is not False
-                and self.acquisition_func_type != "IT-SCAN-JES"
+                and self.acquisition_func_type not in SCAN_ACQUISITIONS
             )
             else None,
             cost_percentage_used=cost_percent,

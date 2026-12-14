@@ -61,7 +61,9 @@ def _bo(  # noqa: C901, PLR0912
     device: torch.device | str | None,
     num_restarts: int = 20,
     n_initial_start_points: int | None = 256,
-    acquisition_func_type: Literal["EI", "IT-JES", "IT-MES", "IT-SCAN-JES"] = "EI",
+    acquisition_func_type: Literal[
+        "EI", "IT-JES", "IT-MES", "IT-SCAN-JES", "IT-SCAN-MES"
+    ] = "EI",
     constraints_func: Callable[[Mapping[str, Any]], float] | None = None,
     log_y: bool = True,
     budget_schedule: Literal[
@@ -102,11 +104,11 @@ def _bo(  # noqa: C901, PLR0912
             `BayesianOptimization.prior_mean`.
         budget_schedule: How the max cost of a sampled config follows the spent cost
             budget, see `BayesianOptimization.budget_schedule`.
-        target_cost: The cost the `"IT-SCAN-JES"` acquisition samples the optima
-            around, which it needs.
-        cost_weighted: Whether the `"IT-SCAN-JES"` acquisition divides its information
-            gain by the normalized log cost of a config, see
-            `BayesianOptimization.cost_weighted`.
+        target_cost: The cost the ScAn acquisitions (`"IT-SCAN-JES"`,
+            `"IT-SCAN-MES"`) sample the optima around, which they need.
+        cost_weighted: Whether the ScAn acquisitions (`"IT-SCAN-JES"`,
+            `"IT-SCAN-MES"`) divide their information gain by the normalized log cost
+            of a config, see `BayesianOptimization.cost_weighted`.
         epsilon: The probability that a config after the initial design is sampled
             uniformly at random, under the same constraints, instead of from the GP.
             `0` turns it off.
@@ -432,7 +434,9 @@ def bayesian_optimization(
     num_restarts: int = 20,
     n_initial_start_points: int | None = 256,
     constraints_func: Callable[[Mapping[str, Any]], float] | None = None,
-    acquisition_func_type: Literal["EI", "IT-JES", "IT-MES", "IT-SCAN-JES"] = "EI",
+    acquisition_func_type: Literal[
+        "EI", "IT-JES", "IT-MES", "IT-SCAN-JES", "IT-SCAN-MES"
+    ] = "EI",
     log_y: bool = True,
     budget_schedule: Literal[
         "none", "space_expansion", "left_budget_contraction"
@@ -504,11 +508,11 @@ def bayesian_optimization(
             budget, see `BayesianOptimization.budget_schedule`. Needs a
             `cost_estimator` and a cost budget given to `scalefm.acquire()`.
         sample_prior_first: Whether the first config is the center of the space.
-        target_cost: The cost the `"IT-SCAN-JES"` acquisition samples the optima
-            around, which it needs.
-        cost_weighted: Whether the `"IT-SCAN-JES"` acquisition divides its information
-            gain by the normalized log cost of a config, see
-            `BayesianOptimization.cost_weighted`.
+        target_cost: The cost the ScAn acquisitions (`"IT-SCAN-JES"`,
+            `"IT-SCAN-MES"`) sample the optima around, which they need.
+        cost_weighted: Whether the ScAn acquisitions (`"IT-SCAN-JES"`,
+            `"IT-SCAN-MES"`) divide their information gain by the normalized log cost
+            of a config, see `BayesianOptimization.cost_weighted`.
         epsilon: The probability that a config after the initial design is sampled
             uniformly at random, under the same constraints, instead of from the GP.
             `0` turns it off.

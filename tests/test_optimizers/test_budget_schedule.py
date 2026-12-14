@@ -14,6 +14,7 @@ from scalefm.optimizers import bayesian_optimization as bo_module
 from scalefm.optimizers.acquisition import information_theoretic
 from scalefm.optimizers.acquisition.information_theoretic import (
     CostWeightedModifiedJES,
+    CostWeightedModifiedMES,
 )
 from scalefm.optimizers.algorithms import bayesian_optimization
 from scalefm.optimizers.models.gp import LogCost, PowerLawMean
@@ -294,6 +295,47 @@ def test_modified_jes_weighs_by_the_cost_only_when_cost_weighted(
         assert all(log_cost is None for log_cost in log_costs)
 
 
+@pytest.mark.parametrize("cost_weighted", [True, False])
+def test_modified_mes_samples_the_min_values_at_the_target(
+    cost_weighted: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    acquisitions: list[CostWeightedModifiedMES] = []
+
+    class Spy(CostWeightedModifiedMES):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            acquisitions.append(self)
+
+    monkeypatch.setattr(information_theoretic, "CostWeightedModifiedMES", Spy)
+    torch.manual_seed(0)
+    # The target 1e5 lies 10x beyond the max cost per config
+    optimizer = _optimizer(
+        "left_budget_contraction",
+        max_cost=1e4,
+        acquisition_func_type="IT-SCAN-MES",
+        target_cost=1e5,
+        cost_weighted=cost_weighted,
+    )
+    budget_info = BudgetInfo(worker_cost_to_spend=1e5)
+    trials: dict[str, Trial] = {}
+    for _ in range(5):
+        sampled = optimizer(trials, budget_info)
+        trials[sampled.id] = _trial(sampled)
+        assert _cost(**sampled.config) <= 1e4
+
+    assert acquisitions
+    log_cost = LogCost(ConfigEncoder.from_parameters(_space().searchables), _cost)
+    for acquisition in acquisitions:
+        # The minimum values are sampled near the target only, botorch's GIBBON does
+        # not add the training inputs, which cost at most 1e4, to its candidates
+        candidate_set = acquisition.gibbon.candidate_set
+        distance = (log_cost.evaluate(candidate_set) - 5.0).abs()
+        assert (distance < math.log10(1.5)).all()
+        assert isinstance(acquisition.log_cost, LogCost) is cost_weighted
+        assert acquisition.c_min_log == pytest.approx(0.0)
+        assert acquisition.c_max_log == pytest.approx(4.0)
+
+
 def test_turning_off_the_cost_weighting_needs_the_modified_jes() -> None:
     with pytest.raises(ValueError, match="cost_weighted"):
         _optimizer(
@@ -406,7 +448,12 @@ def test_prior_mean_keeps_the_schedule(
 
 
 @pytest.mark.parametrize(
-    ("acquisition", "predictor"), [("EI", "power_law"), ("IT-SCAN-JES", "gp_posterior")]
+    ("acquisition", "predictor"),
+    [
+        ("EI", "power_law"),
+        ("IT-SCAN-JES", "gp_posterior"),
+        ("IT-SCAN-MES", "gp_posterior"),
+    ],
 )
 def test_scan_predicts_with_its_gp(acquisition: str, predictor: str) -> None:
     from scalefm.optimizers import _make_info
