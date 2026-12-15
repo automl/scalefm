@@ -452,6 +452,84 @@ def test_gp_posterior_with_the_new_kernels_survives_a_checkpoint(
     assert reloaded.predict(target)[1] == pytest.approx(fit.predict(target)[1])
 
 
+#: A space with an lr whose optimum moves with the model size, for the "shear_ml" kernel
+SHEAR_SPACE = SearchSpace(
+    {
+        "n_params": HPOFloat(1e6, 1e9, log=True, is_compute_scaling=True),
+        "n_data": HPOFloat(1e8, 1e11, log=True, is_compute_scaling=True),
+        "lr": HPOFloat(1e-5, 1e-1, log=True),
+    }
+)
+
+
+def _shear_flops(n_params: float, n_data: float, **_: float) -> float:
+    return _flops(n_params, n_data)
+
+
+def _shear_configs(n: int, seed: int) -> tuple[list[dict[str, float]], list[float]]:
+    rng = np.random.default_rng(seed)
+    configs = [
+        {**config, "lr": float(10 ** rng.uniform(-5, -1))}
+        for config in _configs(_synthetic(n=n, seed=seed))
+    ]
+    losses = [
+        TRUE_LAW.E
+        + TRUE_LAW.A / c["n_params"] ** TRUE_LAW.alpha
+        + TRUE_LAW.B / c["n_data"] ** TRUE_LAW.beta
+        # The best lr falls as n_params^-0.5
+        + 0.1 * (np.log10(c["lr"]) + 0.5 * np.log10(c["n_params"])) ** 2
+        for c in configs
+    ]
+    return configs, losses
+
+
+@pytest.mark.parametrize("prior_mean", ["power_law", "zero"])
+def test_gp_posterior_with_the_shear_kernel_survives_a_checkpoint(
+    tmp_path: Path, prior_mean: str
+) -> None:
+    import torch
+    from gpytorch.kernels import AdditiveKernel
+
+    from scalefm.optimizers.models.gp import ShearKernel
+
+    configs, losses = _shear_configs(n=12, seed=0)
+    fit = gp.fit(
+        space=SHEAR_SPACE,
+        configs=configs,
+        losses=losses,
+        cost_estimator=_shear_flops,
+        cache_dir=tmp_path,
+        seed=1,
+        prior_mean=prior_mean,
+        kernel="shear_ml",
+    )
+    covar = fit.gp.covar_module
+    assert isinstance(covar, AdditiveKernel)
+    shear = covar.kernels[0]
+    assert isinstance(shear, ShearKernel)
+    # The scaling HPs of the space, not every HP
+    index = fit.encoder.index_of
+    assert shear.scale_idx == sorted([index["n_params"], index["n_data"]])
+    assert shear.other_idx == [index["lr"]]
+
+    path = gp.gp_cache_path(tmp_path, 12)
+    load_kwargs = {
+        "space": SHEAR_SPACE,
+        "cost_estimator": _shear_flops,
+        "prior_mean": prior_mean,
+    }
+    assert gp._load_gp_fit(path, 12, kernel="matern_linear", **load_kwargs) is None
+    reloaded = gp._load_gp_fit(path, 12, kernel="shear_ml", **load_kwargs)
+    assert reloaded is not None
+    assert torch.equal(reloaded.gp.covar_module.kernels[0].shear, shear.shear.detach())
+    x = fit.encoder.encode(_shear_configs(n=40, seed=1)[0])
+    with torch.no_grad():
+        mean = fit.gp.posterior(x).mean
+        reloaded_mean = reloaded.gp.posterior(x).mean
+    assert torch.isfinite(mean).all()
+    assert torch.allclose(mean, reloaded_mean)
+
+
 def test_gp_posterior_scan_kernel_fit_is_reproducible_per_seed() -> None:
     import torch
 

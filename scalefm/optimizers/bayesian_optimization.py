@@ -19,6 +19,7 @@ from scalefm.optimizers.models.gp import (
     COST_KERNELS,
     KERNELS,
     LogCost,
+    compute_scaling_hps,
     cost_geometry,
     encode_constraints_func,
     encode_trials_for_gp,
@@ -136,7 +137,9 @@ class BayesianOptimization(ScalingOptimizer):
     vary jointly to it, see `ScanKernel`. `"matern_linear"` is an ARD Matern-5/2 kernel
     plus a linear one. `"cost_ml"` is the `CostKernel` in the log cost and the iso-cost
     coordinates, which needs a `cost_estimator` with either prior mean and a space
-    without categoricals."""
+    without categoricals. `"shear_ml"` is `"matern_linear"` with the Matern kernel on
+    the HPs sheared by the compute-scaling ones, see `ShearKernel`, which needs HPs
+    marked `is_compute_scaling=True` and numerical HPs that are not."""
 
     budget_schedule: Literal["none", "space_expansion", "left_budget_contraction"] = (
         "none"
@@ -710,6 +713,7 @@ class BayesianOptimization(ScalingOptimizer):
         n_to_acquire = n_to_sample - len(sampled_configs)
 
         geometry = self._kernel_cost_geometry(encoder, cost_estimator)
+        scaling_hps = compute_scaling_hps(parameters)
         if self.prior_mean == "zero":
             gp = make_single_obj_gp(
                 x=data.x,
@@ -721,6 +725,7 @@ class BayesianOptimization(ScalingOptimizer):
                 log_y=self.log_y,
                 kernel=self.kernel,
                 cost_geometry=geometry,
+                scaling_hps=scaling_hps,
             )
         elif cost_estimator is None:
             logger.warning(
@@ -728,7 +733,11 @@ class BayesianOptimization(ScalingOptimizer):
                 " instead of the power law in the cost."
             )
             gp = make_default_single_obj_gp(
-                x=data.x, y=data.y, encoder=encoder, kernel=self.kernel
+                x=data.x,
+                y=data.y,
+                encoder=encoder,
+                kernel=self.kernel,
+                scaling_hps=scaling_hps,
             )
         else:
             # Fit a power law to determine GP mean prior
@@ -772,6 +781,7 @@ class BayesianOptimization(ScalingOptimizer):
                 log_y=self.log_y,
                 kernel=self.kernel,
                 cost_geometry=geometry,
+                scaling_hps=scaling_hps,
             )
         fit_gp(gp)
 
