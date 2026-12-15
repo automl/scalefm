@@ -429,10 +429,8 @@ def _train_gp(
     hyperparameters when it fails. The global torch RNG is left as it was.
     """
     import torch
-    from botorch.fit import fit_gpytorch_mll
-    from gpytorch.mlls import ExactMarginalLogLikelihood
 
-    from scalefm.optimizers.models.gp import make_single_obj_gp
+    from scalefm.optimizers.models.gp import fit_gp, make_single_obj_gp
     from scalefm.space import ConfigEncoder
     from scalefm.utils.power_law import fit_power_law_mean_params
 
@@ -474,8 +472,7 @@ def _train_gp(
             log_y=log_y,
             kernel=kernel,
         )
-        mll = ExactMarginalLogLikelihood(gp.likelihood, gp)
-        fit_gpytorch_mll(mll)
+        fit_gp(gp)
     gp.eval()
 
     return GPPosteriorFit(

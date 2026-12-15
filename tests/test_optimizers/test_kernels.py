@@ -273,3 +273,38 @@ def test_kernels_in_the_space_with_a_float_only() -> None:
             cost_estimator=lambda **_: 1.0,
             kernel="cost_ml",
         )
+
+
+def test_fit_gp_retries_after_a_linear_algebra_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The SVD gpytorch runs to add the low rank linear term of "matern_linear" fails
+    # once the line search reaches non-finite hyperparameters
+    calls = 0
+    forward = LinearKernel.forward
+
+    def failing_once(self, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise torch.linalg.LinAlgError(
+                "linalg.svd: The algorithm failed to converge because the input"
+                " matrix contained non-finite values."
+            )
+        return forward(self, *args, **kwargs)
+
+    monkeypatch.setattr(LinearKernel, "forward", failing_once)
+    # botorch alone gives up
+    gp = _gp("matern_linear")
+    mll = ExactMarginalLogLikelihood(gp.likelihood, gp)
+    with pytest.raises(torch.linalg.LinAlgError):
+        fit_gpytorch_mll(mll)
+
+    calls = 0
+    torch.manual_seed(0)
+    gp = _gp("matern_linear")
+    gp_module.fit_gp(gp)
+    assert calls > 1
+    assert all(torch.isfinite(p).all() for p in gp.parameters())
+    with torch.no_grad():
+        assert torch.isfinite(gp.posterior(_data(10, seed=3)[0]).mean).all()

@@ -46,6 +46,7 @@ from gpytorch.means import (
 )
 from gpytorch.priors import LogNormalPrior, NormalPrior
 from gpytorch.utils.warnings import NumericalWarning
+from linear_operator.utils.errors import NotPSDError
 from torch import nn
 
 from scalefm.exceptions import ConstraintViolationError
@@ -444,6 +445,27 @@ class CostKernel(Kernel):
         for var, (f1, f2) in zip(v, [(t1, t2), (t1 * u1, t2 * u2)], strict=True):
             k = k + var * ((f1 * f2).sum(-1) if diag else f1 @ f2.transpose(-1, -2))
         return k
+
+
+#: The errors of a GP fit after which botorch retries it from hyperparameters sampled
+#: from their priors, see `fit_gp()`: a covariance that is not positive definite
+#: (botorch's default), and any other linear algebra error, e.g. of the SVD gpytorch
+#: runs to add the low rank linear term of the `"matern_linear"` kernel, which fails
+#: once the line search reaches non-finite hyperparameters.
+FIT_RETRY_ERRORS: tuple[type[Exception], ...] = (NotPSDError, torch.linalg.LinAlgError)
+
+
+def fit_gp(gp: SingleTaskGP) -> None:
+    """Fit the hyperparameters of `gp` by maximizing the marginal likelihood.
+
+    `fit_gpytorch_mll()`, which retries a failed fit from hyperparameters sampled from
+    their priors up to 5 times, on any of the `FIT_RETRY_ERRORS`. A fit without errors
+    is the same as with `fit_gpytorch_mll()` alone.
+    """
+    fit_gpytorch_mll(
+        ExactMarginalLogLikelihood(likelihood=gp.likelihood, model=gp),
+        caught_exception_types=FIT_RETRY_ERRORS,
+    )
 
 
 def _numeric_kernel(
@@ -1137,9 +1159,7 @@ def fit_and_acquire_from_gp(
             encoder=encoder,
             y_transform=transform,
         )
-        fit_gpytorch_mll(
-            ExactMarginalLogLikelihood(likelihood=cost_gp.likelihood, model=cost_gp)
-        )
+        fit_gp(cost_gp)
         acquisition = cost_cooled_acq(
             acq_fn=acquisition,
             model=cost_gp,

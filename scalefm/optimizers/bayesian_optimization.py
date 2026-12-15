@@ -23,6 +23,7 @@ from scalefm.optimizers.models.gp import (
     encode_constraints_func,
     encode_trials_for_gp,
     fit_and_acquire_from_gp,
+    fit_gp,
     make_default_single_obj_gp,
     make_single_obj_gp,
 )
@@ -772,10 +773,7 @@ class BayesianOptimization(ScalingOptimizer):
                 kernel=self.kernel,
                 cost_geometry=geometry,
             )
-        from botorch.fit import fit_gpytorch_mll
-        from gpytorch import ExactMarginalLogLikelihood
-
-        fit_gpytorch_mll(ExactMarginalLogLikelihood(likelihood=gp.likelihood, model=gp))
+        fit_gp(gp)
 
         if self.acquisition_func_type == "EI":
             acquisition = qLogNoisyExpectedImprovement(
