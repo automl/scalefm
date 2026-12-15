@@ -16,7 +16,10 @@ from botorch.utils.sampling import draw_sobol_samples
 
 from scalefm.exceptions import BudgetExhaustedError, ConstraintViolationError
 from scalefm.optimizers.models.gp import (
+    COST_KERNELS,
+    KERNELS,
     LogCost,
+    cost_geometry,
     encode_constraints_func,
     encode_trials_for_gp,
     fit_and_acquire_from_gp,
@@ -38,6 +41,7 @@ from scalefm.space.scalefm_spaces.scalefm_space import (
 if TYPE_CHECKING:
     from botorch.models import SingleTaskGP
 
+    from scalefm.optimizers.models.gp import CostGeometry, KernelType
     from scalefm.space import ConfigEncoder, SearchSpace
     from scalefm.state import BudgetInfo, Trial
     from scalefm.state.pipeline_eval import UserResultDict
@@ -125,10 +129,13 @@ class BayesianOptimization(ScalingOptimizer):
     standardized outcomes, the `cost_estimator` still serving the budget schedule and
     the max cost per config."""
 
-    kernel: Literal["rbf", "scan"] = "rbf"
-    """The kernel of the numerical HPs of the GP. `"rbf"` is the ARD RBF kernel, one
-    lengthscale per HP. `"scan"` adds learned directions along which HPs vary jointly to
-    it, see `ScanKernel`."""
+    kernel: KernelType = "rbf"
+    """The kernel of the numerical HPs of the GP, see `KernelType`. `"rbf"` is the ARD
+    RBF kernel, one lengthscale per HP. `"scan"` adds learned directions along which HPs
+    vary jointly to it, see `ScanKernel`. `"matern_linear"` is an ARD Matern-5/2 kernel
+    plus a linear one. `"cost_ml"` is the `CostKernel` in the log cost and the iso-cost
+    coordinates, which needs a `cost_estimator` with either prior mean and a space
+    without categoricals."""
 
     budget_schedule: Literal["none", "space_expansion", "left_budget_contraction"] = (
         "none"
@@ -293,6 +300,10 @@ class BayesianOptimization(ScalingOptimizer):
                 f"Unknown budget_schedule {self.budget_schedule!r}, choose one of"
                 f" {list(schedules)}."
             )
+        if self.kernel not in KERNELS:
+            raise ValueError(
+                f"Unknown kernel {self.kernel!r}, choose one of {list(KERNELS)}."
+            )
         if not 0.0 <= self.epsilon <= 1.0:
             raise ValueError(
                 f"`epsilon` is a probability and must lie in [0, 1], got {self.epsilon}."
@@ -316,6 +327,18 @@ class BayesianOptimization(ScalingOptimizer):
                 )
         self.design_samples: list[dict[str, Any]] | None = None
         self._space_log_costs: tuple[float, float] | None = None
+        self._cost_geometry: CostGeometry | None = None
+
+    def _kernel_cost_geometry(
+        self, encoder: ConfigEncoder, cost_estimator: Callable[..., float] | None
+    ) -> CostGeometry | None:
+        """The cost geometry of the space for a kernel in `COST_KERNELS`, computed once,
+        as it is the same every round, see `cost_geometry()`."""
+        if self.kernel not in COST_KERNELS or cost_estimator is None:
+            return None
+        if self._cost_geometry is None:
+            self._cost_geometry = cost_geometry(LogCost(encoder, cost_estimator))
+        return self._cost_geometry
 
     def _space_log_cost_range(
         self, bounds: torch.Tensor, log_cost: LogCost
@@ -685,14 +708,18 @@ class BayesianOptimization(ScalingOptimizer):
 
         n_to_acquire = n_to_sample - len(sampled_configs)
 
+        geometry = self._kernel_cost_geometry(encoder, cost_estimator)
         if self.prior_mean == "zero":
             gp = make_single_obj_gp(
                 x=data.x,
                 y=data.y,
                 encoder=encoder,
                 prior_mean="zero",
+                # Unused unless the kernel needs the cost
+                cost_estimator=cost_estimator,
                 log_y=self.log_y,
                 kernel=self.kernel,
+                cost_geometry=geometry,
             )
         elif cost_estimator is None:
             logger.warning(
@@ -743,6 +770,7 @@ class BayesianOptimization(ScalingOptimizer):
                 mean_bias=mean_params.intercept,
                 log_y=self.log_y,
                 kernel=self.kernel,
+                cost_geometry=geometry,
             )
         from botorch.fit import fit_gpytorch_mll
         from gpytorch import ExactMarginalLogLikelihood

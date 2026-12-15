@@ -20,6 +20,7 @@ from scalefm.optimizers import (
     load_optimizer,
 )
 from scalefm.optimizers.algorithms import PredefinedOptimizers
+from scalefm.optimizers.models.gp import KERNELS
 from scalefm.runtime import _launch_runtime, _save_results
 from scalefm.space.parsing import convert_to_space
 from scalefm.space.scalefm_spaces.parameters import Operation, PipelineSpace
@@ -877,7 +878,7 @@ def predict(  # noqa: PLR0913
     if prior_mean not in ("power_law", "zero"):
         prior_mean = "power_law"
     kernel = optimizer_info.get("info", {}).get("kernel", "rbf")
-    if kernel not in ("rbf", "scan"):
+    if kernel not in KERNELS:
         kernel = "rbf"
     if data_parameter_name is None:
         data_parameter_name = optimizer_info.get("info", {}).get("data_parameter_name")

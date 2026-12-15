@@ -404,6 +404,54 @@ def test_gp_posterior_with_the_scan_kernel_of_the_optimizer(tmp_path: Path) -> N
     assert gp._load_gp_fit(path, 12, kernel="scan", **load_kwargs) is None
 
 
+@pytest.mark.parametrize("kernel", ["matern_linear", "cost_ml"])
+@pytest.mark.parametrize("prior_mean", ["power_law", "zero"])
+def test_gp_posterior_with_the_new_kernels_survives_a_checkpoint(
+    tmp_path: Path, kernel: str, prior_mean: str
+) -> None:
+    import torch
+    from gpytorch.kernels import AdditiveKernel
+
+    from scalefm.optimizers.models.gp import CostKernel
+
+    rows = _synthetic(n=12)
+    kwargs = {
+        "space": SPACE,
+        "configs": _configs(rows),
+        "losses": [r[2] for r in rows],
+        "cost_estimator": _flops,
+        "cache_dir": tmp_path,
+        "seed": 1,
+        "prior_mean": prior_mean,
+    }
+    fit = gp.fit(**kwargs, kernel=kernel)
+    kernel_type = CostKernel if kernel == "cost_ml" else AdditiveKernel
+    assert isinstance(fit.gp.covar_module, kernel_type)
+
+    path = gp.gp_cache_path(tmp_path, 12)
+    load_kwargs = {"space": SPACE, "cost_estimator": _flops, "prior_mean": prior_mean}
+    # The checkpoint of one kernel never loads as another
+    assert gp._load_gp_fit(path, 12, **load_kwargs) is None
+    assert gp._load_gp_fit(path, 12, kernel="scan", **load_kwargs) is None
+    reloaded = gp._load_gp_fit(path, 12, kernel=kernel, **load_kwargs)
+    assert reloaded is not None
+    assert isinstance(reloaded.gp.covar_module, kernel_type)
+
+    # The same posterior, with the cost geometry of the kernel rebuilt, not loaded
+    x = fit.encoder.encode(_configs(_synthetic(n=40, seed=1)))
+    with torch.no_grad():
+        mean = fit.gp.posterior(x).mean
+        reloaded_mean = reloaded.gp.posterior(x).mean
+    assert torch.isfinite(mean).all()
+    assert torch.allclose(mean, reloaded_mean)
+    if kernel == "cost_ml":
+        assert not any("c_dir" in k or "t_slope" in k for k in fit.gp.state_dict())
+        assert torch.equal(fit.gp.covar_module.c_dir, reloaded.gp.covar_module.c_dir)
+    target = 1e17
+    reloaded.seed = 1
+    assert reloaded.predict(target)[1] == pytest.approx(fit.predict(target)[1])
+
+
 def test_gp_posterior_scan_kernel_fit_is_reproducible_per_seed() -> None:
     import torch
 

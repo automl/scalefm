@@ -14,9 +14,12 @@ import pickle
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from scalefm.optimizers.models.gp import KernelType
 
 logger = logging.getLogger(__name__)
 
@@ -389,8 +392,9 @@ def solve_data(
 PriorMean = Literal["power_law", "zero"]
 
 #: The kernel of the numerical HPs of the GP, the one of `BayesianOptimization.kernel`
-#: the observations were acquired with.
-Kernel = Literal["rbf", "scan"]
+#: the observations were acquired with, see `scalefm.optimizers.models.gp.KernelType`.
+#: For annotations only, as this module imports torch lazily.
+Kernel: TypeAlias = "KernelType"
 
 
 def _model_info(
