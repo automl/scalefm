@@ -1,4 +1,4 @@
-"""The `"matern_linear"` and `"cost_ml"` kernels of the numerical HPs."""
+"""The `"matern_linear"`, `"cost_ml"` and `"shear_ml"` kernels of the numerical HPs."""
 
 from __future__ import annotations
 
@@ -16,10 +16,12 @@ from scalefm.optimizers.models.gp import (
     CostKernel,
     LogCost,
     PowerLawMean,
+    ShearKernel,
+    compute_scaling_hps,
     cost_geometry,
     make_single_obj_gp,
 )
-from scalefm.space import HPOCategorical, HPOFloat, HPOInteger
+from scalefm.space import HPOCategorical, HPOFloat, HPOInteger, SearchSpace
 from scalefm.space.encoding import ConfigEncoder
 from scalefm.state import BudgetInfo, Trial
 from tests.test_optimizers.test_budget_schedule import _cost, _optimizer, _space, _trial
@@ -308,3 +310,179 @@ def test_fit_gp_retries_after_a_linear_algebra_error(
     assert all(torch.isfinite(p).all() for p in gp.parameters())
     with torch.no_grad():
         assert torch.isfinite(gp.posterior(_data(10, seed=3)[0]).mean).all()
+
+
+# The "shear_ml" kernel: the compute-scaling HPs shear the others
+
+SCALING_SPACE_PARAMETERS = {
+    "n_params": HPOInteger(1, 1000, log=True, is_compute_scaling=True),
+    "n_data": HPOInteger(1, 1000, log=True, is_compute_scaling=True),
+    "x": HPOFloat(0.0, 1.0),
+}
+SCALING_ENCODER = ConfigEncoder.from_parameters(SCALING_SPACE_PARAMETERS)
+SCALING_HPS = compute_scaling_hps(SCALING_SPACE_PARAMETERS)
+
+
+def _shear_gp(prior_mean: str = "zero", **kwargs) -> SingleTaskGP:
+    x, y = _data()
+    return make_single_obj_gp(
+        x,
+        y,
+        SCALING_ENCODER,
+        prior_mean=prior_mean,  # type: ignore[arg-type]
+        cost_estimator=_cost,
+        log_y=True,
+        kernel="shear_ml",
+        scaling_hps=kwargs.pop("scaling_hps", SCALING_HPS),
+        **kwargs,
+    )
+
+
+def test_compute_scaling_hps() -> None:
+    assert set(SCALING_HPS) == {"n_params", "n_data"}
+    assert compute_scaling_hps(_space().searchables) == ()
+
+
+@pytest.mark.parametrize("prior_mean", ["zero", "power_law"])
+def test_shear_ml_builds_and_fits(prior_mean: str) -> None:
+    gp = _shear_gp(prior_mean)
+    kernel = gp.covar_module
+    assert isinstance(kernel, AdditiveKernel)
+    shear, linear = kernel.kernels
+    assert isinstance(shear, ShearKernel)
+    assert isinstance(linear, LinearKernel)
+    assert isinstance(shear.base, MaternKernel)
+    assert shear.base.nu == 2.5
+    assert shear.base.ard_num_dims == 3
+    index = SCALING_ENCODER.index_of
+    assert shear.scale_idx == sorted([index["n_params"], index["n_data"]])
+    assert shear.other_idx == [index["x"]]
+    # Starts at the base kernel
+    assert torch.equal(shear.shear.detach(), torch.zeros(1, 2, dtype=shear.shear.dtype))
+    mean_type = ZeroMean if prior_mean == "zero" else PowerLawMean
+    assert isinstance(gp.mean_module, mean_type)
+
+    gp_module.fit_gp(gp)
+    assert (shear.shear.detach() != 0).any()
+    with torch.no_grad():
+        mean = gp.posterior(_data(50, seed=1)[0]).mean
+    assert torch.isfinite(mean).all()
+
+
+def test_shear_kernel_is_constant_along_the_sheared_line() -> None:
+    # With A = a, z_x = x - a (n_params, n_data) does not change along x = a s
+    shear = ShearKernel(3, [0, 1])
+    a = torch.tensor([[0.3, -0.5]], dtype=torch.float64)
+    with torch.no_grad():
+        shear.shear.copy_(a)
+    s = torch.rand(5, 2, generator=torch.Generator().manual_seed(0)).double()
+    x = torch.cat([s, s @ a.T + 0.2], dim=-1)
+    z = shear.transform(x)
+    assert torch.allclose(z[:, :2], s)
+    assert torch.allclose(z[:, 2], torch.full((5,), 0.2, dtype=torch.float64))
+
+
+@pytest.mark.parametrize("scaling_hps", [(), ("n_params", "n_data", "x"), ("not_an_hp",)])
+def test_shear_ml_needs_scaling_and_other_hps(scaling_hps: tuple[str, ...]) -> None:
+    with pytest.raises(ValueError, match="compute-scaling"):
+        _shear_gp(scaling_hps=scaling_hps)
+
+
+def test_shear_ml_in_mixed_spaces() -> None:
+    parameters = {
+        "n_params": HPOInteger(1, 1000, log=True, is_compute_scaling=True),
+        "lr": HPOFloat(1e-4, 1e-1, log=True),
+        "c": HPOCategorical(["a", "b"]),
+    }
+    encoder = ConfigEncoder.from_parameters(parameters)
+    x = encoder.encode(
+        [
+            {"n_params": 10 * i + 1, "lr": 10 ** (-1 - i / 4), "c": "ab"[i % 2]}
+            for i in range(8)
+        ]
+    )
+    y = torch.rand(8, 1, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    gp = make_single_obj_gp(
+        x,
+        y,
+        encoder,
+        prior_mean="zero",
+        kernel="shear_ml",
+        scaling_hps=compute_scaling_hps(parameters),
+    )
+    # gpytorch flattens the sum of the numerical and the categorical kernel
+    shear = gp.covar_module.kernels[0]
+    assert isinstance(shear, ShearKernel)
+    # The columns among the numerical HPs, the inputs the kernel is given
+    numerics = [encoder.index_of["lr"], encoder.index_of["n_params"]]
+    assert shear.active_dims.tolist() == sorted(numerics)
+    assert shear.scale_idx == [sorted(numerics).index(encoder.index_of["n_params"])]
+    gp_module.fit_gp(gp)
+    with torch.no_grad():
+        assert torch.isfinite(gp.posterior(x).mean).all()
+
+
+def test_shear_ml_covariance_is_positive_semidefinite() -> None:
+    covar = _shear_gp().covar_module
+    with torch.no_grad():
+        for name, param in covar.named_parameters():
+            param.copy_(torch.randn_like(param, dtype=param.dtype) * 0.5)
+            assert torch.isfinite(param).all(), name
+        x = torch.rand(4, 60, 3, generator=torch.Generator().manual_seed(1)).double()
+        k = covar(x).to_dense()
+        assert torch.allclose(k, k.transpose(-1, -2))
+        eigenvalues = torch.linalg.eigvalsh(k)
+        assert (eigenvalues > -1e-8 * eigenvalues.abs().max()).all()
+        diag = covar(x, diag=True)
+        assert torch.allclose(diag, k.diagonal(dim1=-2, dim2=-1))
+
+
+@pytest.mark.parametrize(
+    ("acquisition", "prior_mean"), [("IT-JES", "zero"), ("IT-SCAN-JES", "power_law")]
+)
+def test_bayesian_optimization_samples_with_the_shear_kernel(
+    acquisition: str, prior_mean: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gps: list[SingleTaskGP] = []
+    make_gp = bo_module.make_single_obj_gp
+
+    def spy_gp(*args, **kwargs) -> SingleTaskGP:
+        gps.append(make_gp(*args, **kwargs))
+        return gps[-1]
+
+    monkeypatch.setattr(bo_module, "make_single_obj_gp", spy_gp)
+    torch.manual_seed(0)
+    optimizer = _optimizer(
+        "left_budget_contraction",
+        max_cost=1e4,
+        space=SearchSpace(SCALING_SPACE_PARAMETERS),
+        acquisition_func_type=acquisition,
+        target_cost=1e5,
+        prior_mean=prior_mean,
+        kernel="shear_ml",
+    )
+    budget_info = BudgetInfo(worker_cost_to_spend=1e5)
+    trials: dict[str, Trial] = {}
+    for _ in range(6):
+        sampled = optimizer(trials, budget_info)
+        trials[sampled.id] = _trial(sampled)
+        assert _cost(**sampled.config) <= 1e4
+
+    assert len(gps) >= 2
+    for gp in gps:
+        shear, linear = gp.covar_module.kernels
+        assert isinstance(shear, ShearKernel)
+        assert isinstance(linear, LinearKernel)
+        assert len(shear.scale_idx) == 2
+    mean_type = ZeroMean if prior_mean == "zero" else PowerLawMean
+    assert all(isinstance(gp.mean_module, mean_type) for gp in gps)
+
+
+def test_shear_ml_optimizer_needs_compute_scaling_hps() -> None:
+    optimizer = _optimizer("none", kernel="shear_ml", prior_mean="zero")
+    trials: dict[str, Trial] = {}
+    for _ in range(4):  # The initial design needs no GP
+        sampled = optimizer(trials, BudgetInfo())
+        trials[sampled.id] = _trial(sampled)
+    with pytest.raises(ValueError, match="is_compute_scaling"):
+        optimizer(trials, BudgetInfo())

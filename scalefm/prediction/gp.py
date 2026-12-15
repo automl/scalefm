@@ -430,7 +430,11 @@ def _train_gp(
     """
     import torch
 
-    from scalefm.optimizers.models.gp import fit_gp, make_single_obj_gp
+    from scalefm.optimizers.models.gp import (
+        compute_scaling_hps,
+        fit_gp,
+        make_single_obj_gp,
+    )
     from scalefm.space import ConfigEncoder
     from scalefm.utils.power_law import fit_power_law_mean_params
 
@@ -471,6 +475,7 @@ def _train_gp(
             mean_bias=mean_params.intercept,
             log_y=log_y,
             kernel=kernel,
+            scaling_hps=compute_scaling_hps(parameters),
         )
         fit_gp(gp)
     gp.eval()
@@ -526,7 +531,7 @@ def _load_gp_fit(
 ) -> GPPosteriorFit | None:
     import torch
 
-    from scalefm.optimizers.models.gp import make_single_obj_gp
+    from scalefm.optimizers.models.gp import compute_scaling_hps, make_single_obj_gp
     from scalefm.space import ConfigEncoder
 
     if not path.exists():
@@ -557,6 +562,7 @@ def _load_gp_fit(
                 mean_bias=checkpoint["mean_bias"],
                 log_y=log_y,
                 kernel=kernel,
+                scaling_hps=compute_scaling_hps(space.searchables),
             )
         gp.load_state_dict(checkpoint["gp_state_dict"])
         gp.eval()
