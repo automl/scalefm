@@ -45,6 +45,7 @@ from scalefm.space.scalefm_spaces.scalefm_space import (
 )
 
 if TYPE_CHECKING:
+    from scalefm.optimizers.models.gp import KernelType
     from scalefm.space import SearchSpace
 
 
@@ -70,7 +71,7 @@ def _bo(  # noqa: C901, PLR0912
         "none", "space_expansion", "left_budget_contraction"
     ] = "none",
     prior_mean: Literal["power_law", "zero"] = "power_law",
-    kernel: Literal["rbf", "scan"] = "rbf",
+    kernel: KernelType = "rbf",
     target_cost: float | None = None,
     cost_weighted: bool = True,
     epsilon: float = 0.2,
@@ -102,6 +103,8 @@ def _bo(  # noqa: C901, PLR0912
             of the objective.
         prior_mean: The prior mean of the GP, the power law in the cost or zero, see
             `BayesianOptimization.prior_mean`.
+        kernel: The kernel of the numerical HPs of the GP, see
+            `BayesianOptimization.kernel`.
         budget_schedule: How the max cost of a sampled config follows the spent cost
             budget, see `BayesianOptimization.budget_schedule`.
         target_cost: The cost the ScAn acquisitions (`"IT-SCAN-JES"`,
@@ -442,7 +445,7 @@ def bayesian_optimization(
         "none", "space_expansion", "left_budget_contraction"
     ] = "none",
     prior_mean: Literal["power_law", "zero"] = "power_law",
-    kernel: Literal["rbf", "scan"] = "rbf",
+    kernel: KernelType = "rbf",
     target_cost: float | None = None,
     cost_weighted: bool = True,
     epsilon: float = 0.2,
@@ -504,6 +507,8 @@ def bayesian_optimization(
             of the objective.
         prior_mean: The prior mean of the GP, the power law in the cost or zero, see
             `BayesianOptimization.prior_mean`.
+        kernel: The kernel of the numerical HPs of the GP, see
+            `BayesianOptimization.kernel`.
         budget_schedule: How the max cost of a sampled config follows the spent cost
             budget, see `BayesianOptimization.budget_schedule`. Needs a
             `cost_estimator` and a cost budget given to `scalefm.acquire()`.
