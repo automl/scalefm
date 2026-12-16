@@ -74,6 +74,7 @@ def _bo(  # noqa: C901, PLR0912
     kernel: KernelType = "rbf",
     target_cost: float | None = None,
     cost_weighted: bool = True,
+    cost_offset: float = 1.0,
     epsilon: float = 0.2,
 ) -> BayesianOptimization:
     """Initialise the BO loop.
@@ -112,6 +113,8 @@ def _bo(  # noqa: C901, PLR0912
         cost_weighted: Whether the ScAn acquisitions (`"IT-SCAN-JES"`,
             `"IT-SCAN-MES"`) divide their information gain by the normalized log cost
             of a config, see `BayesianOptimization.cost_weighted`.
+        cost_offset: The decades added to the `log10` cost above the cheapest config
+            in that cost weighting, see `BayesianOptimization.cost_offset`.
         epsilon: The probability that a config after the initial design is sampled
             uniformly at random, under the same constraints, instead of from the GP.
             `0` turns it off.
@@ -181,6 +184,7 @@ def _bo(  # noqa: C901, PLR0912
         kernel=kernel,
         target_cost=target_cost,
         cost_weighted=cost_weighted,
+        cost_offset=cost_offset,
         epsilon=epsilon,
     )
 
@@ -448,6 +452,7 @@ def bayesian_optimization(
     kernel: KernelType = "rbf",
     target_cost: float | None = None,
     cost_weighted: bool = True,
+    cost_offset: float = 1.0,
     epsilon: float = 0.2,
     sample_prior_first: bool = False,
 ) -> BayesianOptimization:
@@ -518,6 +523,8 @@ def bayesian_optimization(
         cost_weighted: Whether the ScAn acquisitions (`"IT-SCAN-JES"`,
             `"IT-SCAN-MES"`) divide their information gain by the normalized log cost
             of a config, see `BayesianOptimization.cost_weighted`.
+        cost_offset: The decades added to the `log10` cost above the cheapest config
+            in that cost weighting, see `BayesianOptimization.cost_offset`.
         epsilon: The probability that a config after the initial design is sampled
             uniformly at random, under the same constraints, instead of from the GP.
             `0` turns it off.
@@ -575,6 +582,7 @@ def bayesian_optimization(
         budget_schedule=budget_schedule,
         target_cost=target_cost,
         cost_weighted=cost_weighted,
+        cost_offset=cost_offset,
         epsilon=epsilon,
     )
 
