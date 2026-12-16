@@ -105,7 +105,9 @@ class BayesianOptimization(ScalingOptimizer):
     ] = "EI"
     """`"IT-SCAN-JES"` and `"IT-SCAN-MES"` are JES and MES (GIBBON) with the optima,
     respectively the minimum values, sampled at `target_cost` and the cost weighting
-    of `cost_weighted`, see `SCAN_ACQUISITIONS`."""
+    of `cost_weighted`, see `SCAN_ACQUISITIONS`. Both JES (`"IT-JES"`,
+    `"IT-SCAN-JES"`) use `MinimizingJointEntropySearch`, botorch's JES with the signs
+    of minimization fixed."""
     cost_estimator: CostEstimator | None = None
     target_cost: float | None = None
     """The cost the ScAn acquisitions (`"IT-SCAN-JES"`, `"IT-SCAN-MES"`) sample the
@@ -119,6 +121,13 @@ class BayesianOptimization(ScalingOptimizer):
     cost then only capping the configs through the `budget_schedule` and
     `max_cost_per_config`. Only the ScAn acquisitions weigh by the cost like this, so
     turning it off needs one of them."""
+
+    cost_offset: float = 1.0
+    """The decades added to the `log10` cost above the cheapest config of the space in
+    the cost weighting of the ScAn acquisitions, `c_norm`: the cheapest config weighs at
+    most `1 + span / cost_offset` times as much as one at the max cost, with `span` the
+    decades between them. Smaller favors cheap configs more; it must be positive, as
+    the weighting has a pole at the cheapest config at 0."""
 
     log_y: bool = True
     """Whether the GP with the power law prior mean in the cost models the log of the
@@ -311,6 +320,11 @@ class BayesianOptimization(ScalingOptimizer):
         if not 0.0 <= self.epsilon <= 1.0:
             raise ValueError(
                 f"`epsilon` is a probability and must lie in [0, 1], got {self.epsilon}."
+            )
+        if not self.cost_offset > 0.0:
+            raise ValueError(
+                f"`cost_offset` must be positive, got {self.cost_offset}: the cost"
+                " weighting has a pole at the cheapest config at 0."
             )
         if not self.cost_weighted and self.acquisition_func_type not in SCAN_ACQUISITIONS:
             # Other acquisitions have no such cost weighting, it would be ignored
@@ -797,8 +811,11 @@ class BayesianOptimization(ScalingOptimizer):
                 prune_baseline=True,
             )
         elif self.acquisition_func_type == "IT-JES":
-            from botorch.acquisition.joint_entropy_search import qJointEntropySearch
             from botorch.acquisition.utils import get_optimal_samples
+
+            from scalefm.optimizers.acquisition.information_theoretic import (
+                MinimizingJointEntropySearch,
+            )
 
             lower = [domain.lower for domain in encoder.domains]
             upper = [domain.upper for domain in encoder.domains]
@@ -832,7 +849,8 @@ class BayesianOptimization(ScalingOptimizer):
                     "NaN/Inf detected in optimal_samples from get_optimal_samples. "
                 )
 
-            acquisition = qJointEntropySearch(
+            # botorch's `qJointEntropySearch(maximize=False)` gets the signs wrong
+            acquisition = MinimizingJointEntropySearch(
                 model=gp,
                 optimal_inputs=optimal_inputs,
                 optimal_outputs=optimal_outputs,
@@ -840,7 +858,6 @@ class BayesianOptimization(ScalingOptimizer):
                 estimation_type="MC",
                 num_samples=128,
                 X_pending=None,
-                maximize=False,
             )
         elif self.acquisition_func_type == "IT-MES":
             from botorch.acquisition.max_value_entropy_search import (
@@ -904,8 +921,7 @@ class BayesianOptimization(ScalingOptimizer):
 
             # Fixed bounds for the normalized cost term, so it doesn't move with
             # the costs observed so far. The low end is the cheapest config of the
-            # space, under it `c_norm` is clamped at its epsilon and every config
-            # would be equally (and very) cheap.
+            # space, `c_norm` counts the decades above it plus `cost_offset`.
             space_min_log, space_max_log = self._space_log_cost_range(bounds, log_cost)
             c_max_log = (
                 math.log10(max_cost_bound)
@@ -918,7 +934,7 @@ class BayesianOptimization(ScalingOptimizer):
             weighting_log_cost = log_cost if self.cost_weighted else None
             if self.acquisition_func_type == "IT-SCAN-JES":
                 # Sample S posterior paths over the C_target-filtered candidate set
-                # and take the argmin of each path to get fantasy optima at C_target.
+                # and take the argmin of each path to get the optima at C_target.
                 optimal_inputs, optimal_outputs = _sample_optima(
                     gp, candidate_set, num_optima=4
                 )
@@ -936,6 +952,7 @@ class BayesianOptimization(ScalingOptimizer):
                     log_cost=weighting_log_cost,
                     c_min_log=space_min_log,
                     c_max_log=c_max_log,
+                    cost_offset=self.cost_offset,
                 )
             else:
                 # The minimum values are sampled over the C_target-filtered
@@ -946,6 +963,7 @@ class BayesianOptimization(ScalingOptimizer):
                     log_cost=weighting_log_cost,
                     c_min_log=space_min_log,
                     c_max_log=c_max_log,
+                    cost_offset=self.cost_offset,
                 )
         else:
             raise NotImplementedError(
