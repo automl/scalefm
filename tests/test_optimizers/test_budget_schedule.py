@@ -206,11 +206,15 @@ def test_schedule_needs_a_budget() -> None:
         optimizer({}, BudgetInfo())
 
 
-def _run_modified_jes(schedule: str, n_trials: int = 5) -> None:
+def _run_modified_jes(schedule: str, n_trials: int = 5, **kwargs) -> None:
     torch.manual_seed(0)
     # The target 1e5 lies 10x beyond the max cost per config
     optimizer = _optimizer(
-        schedule, max_cost=1e4, acquisition_func_type="IT-SCAN-JES", target_cost=1e5
+        schedule,
+        max_cost=1e4,
+        acquisition_func_type="IT-SCAN-JES",
+        target_cost=1e5,
+        **kwargs,
     )
     budget_info = BudgetInfo(worker_cost_to_spend=1e5)
     trials: dict[str, Trial] = {}
@@ -240,6 +244,35 @@ def test_modified_jes_samples_the_optima_at_the_target_beyond_the_cap(
         distance = (log_cost.evaluate(candidate_set) - 5.0).abs()
         assert (distance < math.log10(1.5)).all()
     assert "target FLOPs" not in caplog.text
+
+
+def test_global_optima_are_sampled_over_the_whole_space(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    candidate_sets: list[torch.Tensor] = []
+    sample_optima = bo_module._sample_optima
+
+    def spy(gp, candidate_set, num_optima):
+        candidate_sets.append(candidate_set)
+        return sample_optima(gp, candidate_set, num_optima)
+
+    monkeypatch.setattr(bo_module, "_sample_optima", spy)
+    _run_modified_jes("left_budget_contraction", global_optima=True)
+
+    assert candidate_sets
+    log_cost = LogCost(ConfigEncoder.from_parameters(_space().searchables), _cost)
+    for candidate_set in candidate_sets:
+        log10_costs = log_cost.evaluate(candidate_set)
+        # The space spans 1 to 1e6: the candidates reach far below and above 1e5
+        assert log10_costs.min() < 3.0
+        assert ((log10_costs - 5.0).abs() >= math.log10(1.5)).any()
+
+
+def test_global_optima_need_a_scan_acquisition() -> None:
+    with pytest.raises(ValueError, match="global_optima"):
+        _optimizer(
+            "left_budget_contraction", acquisition_func_type="IT-JES", global_optima=True
+        )
 
 
 @pytest.mark.parametrize("schedule", ["space_expansion", "left_budget_contraction"])
