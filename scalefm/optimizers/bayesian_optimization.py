@@ -122,6 +122,13 @@ class BayesianOptimization(ScalingOptimizer):
     `max_cost_per_config`. Only the ScAn acquisitions weigh by the cost like this, so
     turning it off needs one of them."""
 
+    global_optima: bool = False
+    """Whether the ScAn acquisitions (`"IT-SCAN-JES"`, `"IT-SCAN-MES"`) sample the
+    optima, respectively the minimum values, over the whole space instead of near
+    `target_cost`, an ablation of the target. The candidates are the same feasible
+    Sobol pool, without the cost window; the cost weighting and the acquisition
+    optimization are unchanged. It needs one of the ScAn acquisitions."""
+
     cost_offset: float = 1.0
     """The decades added to the `log10` cost above the cheapest config of the space in
     the cost weighting of the ScAn acquisitions, `c_norm`: the cheapest config weighs at
@@ -332,6 +339,12 @@ class BayesianOptimization(ScalingOptimizer):
                 "`cost_weighted=False` turns off the cost weighting of the ScAn"
                 f" acquisitions {list(SCAN_ACQUISITIONS)}, not of"
                 f" {self.acquisition_func_type!r}."
+            )
+        if self.global_optima and self.acquisition_func_type not in SCAN_ACQUISITIONS:
+            # Only the ScAn acquisitions sample the optima at a target cost
+            raise ValueError(
+                "`global_optima=True` drops the target cost of the ScAn acquisitions"
+                f" {list(SCAN_ACQUISITIONS)}, not of {self.acquisition_func_type!r}."
             )
         if isinstance(self.space, PipelineSpace):
             converted_space = convert_scalefm_to_classic_search_space(self.space)
@@ -916,7 +929,11 @@ class BayesianOptimization(ScalingOptimizer):
                     encoder=encoder,
                 )
             candidate_set = _candidates_near_target(
-                bounds, log_cost, target_cost, user_constraints_func
+                bounds,
+                log_cost,
+                target_cost,
+                user_constraints_func,
+                window=not self.global_optima,
             )
 
             # Fixed bounds for the normalized cost term, so it doesn't move with
@@ -1108,9 +1125,13 @@ def _candidates_near_target(
     n: int = 2048,
     max_draws: int = 8,
     min_count: int = 64,
+    window: bool = True,
 ) -> torch.Tensor:
     """The (encoded) Sobol candidates of the space that cost within 1.5x of the target
     cost, to sample the optima at the target over.
+
+    With `window=False` it is the first feasible batch of `n`, whatever its cost: the
+    optima are then the global ones (`BayesianOptimization.global_optima`).
 
     The configs near the target can be a small part of the space, so up to `max_draws`
     batches of `n` are drawn until `min_count` lie within 1.5x. With too few even then,
@@ -1122,6 +1143,8 @@ def _candidates_near_target(
         batch = draw_sobol_samples(bounds=bounds, n=n, q=1).squeeze(1)
         batch = _feasible_candidates(batch.to(torch.float64), encoded_constraints_func)
         pool = torch.cat([pool, batch])
+        if not window:
+            return pool
         distance = (log_cost.evaluate(pool) - log10_target).abs()
         if (distance < math.log10(1.5)).sum() >= min_count:
             break

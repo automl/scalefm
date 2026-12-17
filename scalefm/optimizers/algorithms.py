@@ -74,6 +74,7 @@ def _bo(  # noqa: C901, PLR0912
     kernel: KernelType = "rbf",
     target_cost: float | None = None,
     cost_weighted: bool = True,
+    global_optima: bool = False,
     cost_offset: float = 1.0,
     epsilon: float = 0.2,
 ) -> BayesianOptimization:
@@ -113,6 +114,9 @@ def _bo(  # noqa: C901, PLR0912
         cost_weighted: Whether the ScAn acquisitions (`"IT-SCAN-JES"`,
             `"IT-SCAN-MES"`) divide their information gain by the normalized log cost
             of a config, see `BayesianOptimization.cost_weighted`.
+        global_optima: Whether the ScAn acquisitions sample the optima over the whole
+            space instead of near `target_cost`, see
+            `BayesianOptimization.global_optima`.
         cost_offset: The decades added to the `log10` cost above the cheapest config
             in that cost weighting, see `BayesianOptimization.cost_offset`.
         epsilon: The probability that a config after the initial design is sampled
@@ -184,6 +188,7 @@ def _bo(  # noqa: C901, PLR0912
         kernel=kernel,
         target_cost=target_cost,
         cost_weighted=cost_weighted,
+        global_optima=global_optima,
         cost_offset=cost_offset,
         epsilon=epsilon,
     )
@@ -452,6 +457,7 @@ def bayesian_optimization(
     kernel: KernelType = "rbf",
     target_cost: float | None = None,
     cost_weighted: bool = True,
+    global_optima: bool = False,
     cost_offset: float = 1.0,
     epsilon: float = 0.2,
     sample_prior_first: bool = False,
@@ -523,6 +529,9 @@ def bayesian_optimization(
         cost_weighted: Whether the ScAn acquisitions (`"IT-SCAN-JES"`,
             `"IT-SCAN-MES"`) divide their information gain by the normalized log cost
             of a config, see `BayesianOptimization.cost_weighted`.
+        global_optima: Whether the ScAn acquisitions sample the optima over the whole
+            space instead of near `target_cost`, see
+            `BayesianOptimization.global_optima`.
         cost_offset: The decades added to the `log10` cost above the cheapest config
             in that cost weighting, see `BayesianOptimization.cost_offset`.
         epsilon: The probability that a config after the initial design is sampled
@@ -582,6 +591,7 @@ def bayesian_optimization(
         budget_schedule=budget_schedule,
         target_cost=target_cost,
         cost_weighted=cost_weighted,
+        global_optima=global_optima,
         cost_offset=cost_offset,
         epsilon=epsilon,
     )
