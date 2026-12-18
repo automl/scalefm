@@ -401,3 +401,44 @@ def test_ladder_refines_the_data_when_the_models_run_out() -> None:
 def test_ladder_options_are_validated(kwargs, match) -> None:
     with pytest.raises(ValueError, match=match):
         _optimizer(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"strategy": "approach1", "data_multipliers": [1, 5, 20, 80]},
+        {"strategy": "approach2"},
+    ],
+)
+def test_ladder_lays_out_no_config_twice_on_a_coarse_data_grid(kwargs) -> None:
+    # Few models and data that takes only powers of 2: the levels are refined again
+    # and again, and neighbouring levels put a model on the same data value. The grid
+    # search would evaluate such a config only once, and spend less than the budget
+    space = SearchSpace(
+        {
+            "width": HPOInteger(8, 64, log=True, log_base=2, is_compute_scaling=True),
+            "depth": HPOInteger(1, 4, log=True, log_base=2, is_compute_scaling=True),
+            "n_data": HPOInteger(
+                1_024, 65_536, log=True, log_base=2, is_compute_scaling=True
+            ),
+            "lr": HPOFloat(1e-5, 1e-1, log=True),
+        }
+    )
+    optimizer, _ = load_optimizer(
+        (
+            "chinchilla",
+            {
+                "data_parameter_name": "n_data",
+                "params_estimator": _n_params,
+                "model_set": "ladder",
+                **kwargs,
+            },
+        ),
+        space,
+        cost_estimator=CostEstimator.from_callable(_flops),
+        max_cost_per_config=MAX_COST_PER_CONFIG,
+    )
+    optimizer({}, BUDGET)
+    configs = optimizer.config_list
+    assert len(configs) > 10
+    assert len({tuple(sorted(c.items())) for c in configs}) == len(configs)
