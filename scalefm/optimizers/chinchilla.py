@@ -28,6 +28,7 @@ from scalefm.optimizers.optimizer import (
     SampledConfig,
     ScalingOptimizer,
 )
+from scalefm.optimizers.utils.util import get_trial_config_unique_key
 from scalefm.sampling import Sampler
 from scalefm.space import Domain, HPOCategorical
 from scalefm.utils.cost_estimator import CostEstimator
@@ -95,13 +96,13 @@ def _level_candidates(
     rungs: Sequence[Sequence[_Model]],
     on_level: Sequence[_Model],
     level: float,
-    place: Callable[[_Model, float], dict[str, Any] | None],
+    available: Callable[[_Model, float], bool],
 ) -> list[_Model]:
     """The models to try next on an ISO-FLOP level, the best first.
 
-    One per rung, the nearest to the reference shape that reaches the level and is not
-    on it yet. The first model of a level is the one in the middle of the range of
-    parameter counts that reach it, every later one the farthest from those on it.
+    One per rung, the nearest to the reference shape that is `available` on the level
+    and not on it yet. The first model of a level is the one in the middle of the range
+    of parameter counts available on it, every later one the farthest from those on it.
     """
     taken = {model.scaling for model in on_level}
     candidates = [
@@ -109,11 +110,7 @@ def _level_candidates(
         for rung in rungs
         if (
             model := next(
-                (
-                    m
-                    for m in rung
-                    if m.scaling not in taken and place(m, level) is not None
-                ),
+                (m for m in rung if m.scaling not in taken and available(m, level)),
                 None,
             )
         )
@@ -869,6 +866,7 @@ class ChinchillaGuidedScaling(ScalingOptimizer):
         used_flops = 0.0
         chosen: list[_Model] = []
         passes: list[list[tuple[float, dict[str, Any]]]] = []
+        laid_out: set[tuple[tuple[str, Any], ...]] = set()
         for k in range(max(len(rung) for rung in rungs)):
             this_pass = []
             for rung in reversed(rungs):
@@ -882,6 +880,7 @@ class ChinchillaGuidedScaling(ScalingOptimizer):
                 used_flops += cost
                 chosen.append(model)
                 this_pass.extend((model.n_params, config) for config in configs)
+                laid_out.update(get_trial_config_unique_key(c) for c in configs)
             passes.append(this_pass)
 
         # The middles are 1% from either neighbour at a ratio of 1.02
@@ -895,9 +894,11 @@ class ChinchillaGuidedScaling(ScalingOptimizer):
                 for config in self._multiplier_configs(
                     model, non_scaling_params, middles
                 ):
+                    key = get_trial_config_unique_key(config)
                     cost = self._flops(config)
-                    if used_flops + cost <= budget:
+                    if key not in laid_out and used_flops + cost <= budget:
                         used_flops += cost
+                        laid_out.add(key)
                         this_pass.append((model.n_params, config))
             multipliers = sorted({*multipliers, *middles})
             if not this_pass:
@@ -982,6 +983,16 @@ class ChinchillaGuidedScaling(ScalingOptimizer):
             usable=lambda model: any(place(model, level) is not None for level in levels),
         )
 
+        # Neighbouring levels may put a model on the same data value of a coarse data
+        # grid, the same configuration, which would be evaluated only once
+        laid_out: set[tuple[tuple[str, Any], ...]] = set()
+
+        def available(model: _Model, level: float) -> bool:
+            config = place(model, level)
+            return (
+                config is not None and get_trial_config_unique_key(config) not in laid_out
+            )
+
         budget = self.max_evaluation_flops
         used_flops = 0.0
         picked: dict[float, list[_Model]] = {level: [] for level in levels}
@@ -990,13 +1001,14 @@ class ChinchillaGuidedScaling(ScalingOptimizer):
         while True:
             this_round = []
             for level in sorted(picked, reverse=True):
-                for model in _level_candidates(rungs, picked[level], level, place):
+                for model in _level_candidates(rungs, picked[level], level, available):
                     config = place(model, level)
                     assert config is not None
                     cost = self._flops(config)
                     if used_flops + cost <= budget:
                         used_flops += cost
                         picked[level].append(model)
+                        laid_out.add(get_trial_config_unique_key(config))
                         this_round.append((level, config))
                         break
             if this_round:
