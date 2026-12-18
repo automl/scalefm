@@ -682,6 +682,10 @@ def chinchilla(
     data_multipliers: Sequence[float] | None = None,
     iso_flop_steps: int = 10,
     candidates_per_iso_flop: int = 10,
+    model_set: Literal["walk", "ladder"] = "walk",
+    shape_fn: Callable[..., float] | None = None,
+    reference_shape: float | None = None,
+    ladder_ratio: float = 2 ** (1 / 4),
 ) -> ChinchillaGuidedScaling:
     """Chinchilla guided scaling, following
     [Training Compute-Optimal Large Language Models](https://arxiv.org/abs/2203.15556).
@@ -734,6 +738,22 @@ def chinchilla(
         iso_flop_steps: The number of ISO-FLOP levels of `"approach2"`.
         candidates_per_iso_flop: How many configurations to place on an ISO-FLOP
             level.
+        model_set: Which models the configurations are laid out on.
+
+            * `"walk"`: one path through the grid of the model-scaling parameters,
+                that grows one of them per step. It ends at the top of the grid, so
+                it may spend only a part of the budget.
+            * `"ladder"`: every model of the grid that fits `max_cost_per_config`,
+                in rungs of `ladder_ratio` in parameter count, filled pass by pass
+                from the largest rung, the model nearest to `reference_shape` first,
+                until the budget is spent. If the models run out first, the data
+                multipliers (`"approach1"`) or the ISO-FLOP levels (`"approach2"`)
+                are refined.
+        shape_fn: Called as `shape_fn(**config)`, returns the shape of the model,
+            such as its ratio of width to depth, to order the models of a rung.
+        reference_shape: The `shape_fn` value the models of a rung should be near,
+            by default the geometric middle of the shapes of the grid.
+        ladder_ratio: The ratio of parameter counts between neighbouring rungs.
     """
     if isinstance(pipeline_space, PipelineSpace):
         converted_space = convert_scalefm_to_classic_search_space(pipeline_space)
@@ -752,6 +772,10 @@ def chinchilla(
         data_multipliers=data_multipliers,
         iso_flop_steps=iso_flop_steps,
         candidates_per_iso_flop=candidates_per_iso_flop,
+        model_set=model_set,
+        shape_fn=shape_fn,
+        reference_shape=reference_shape,
+        ladder_ratio=ladder_ratio,
     )
 
 
