@@ -42,7 +42,9 @@ dependencies = [
     "numpy>=2.0",
     "pandas>=2.0",
     "scipy>=1.13.1",
-    "torch>=2.0.1",
+    # torch 2.16 removed `torch.jit.script`, which linear-operator 0.5.3 and pyro-ppl,
+    # the dependencies botorch 0.12.0 pins, call on import
+    "torch>=2.0.1,<2.16",
     "matplotlib>=3.0",
     "more-itertools",
     "portalocker>=2.0",
