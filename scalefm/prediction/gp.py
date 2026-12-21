@@ -13,6 +13,7 @@ import os
 import pickle
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
@@ -324,12 +325,13 @@ class GPPosteriorFit:
         unit[:, other_cols] = sobol
         decoded = self.encoder.decode(unit)
 
+        def cost_at(config: dict[str, Any], value: float | int) -> float:
+            return float(self.cost_estimator(**{**config, name: value}))
+
         solved = 0
         for config in decoded:
             data = solve_data(
-                lambda value, config=config: self.cost_estimator(
-                    **{**config, name: value}
-                ),
+                partial(cost_at, config),
                 target_flop,
                 lower=float(domain.lower),
                 upper=float(domain.upper),

@@ -868,7 +868,7 @@ class ChinchillaGuidedScaling(ScalingOptimizer):
         passes: list[list[tuple[float, dict[str, Any]]]] = []
         laid_out: set[tuple[tuple[str, Any], ...]] = set()
         for k in range(max(len(rung) for rung in rungs)):
-            this_pass = []
+            this_pass: list[tuple[float, dict[str, Any]]] = []
             for rung in reversed(rungs):
                 if k >= len(rung):
                     continue

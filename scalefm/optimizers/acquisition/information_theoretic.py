@@ -52,7 +52,7 @@ class MinimizingJointEntropySearch(qJointEntropySearch):
             **kwargs,
         )
         # `forward()` compares them with the negated posterior mean
-        self.optimal_outputs = -self.optimal_outputs
+        self.optimal_outputs: Tensor = -self.optimal_outputs
 
     def _compute_monte_carlo_variables(
         self, posterior: Posterior
