@@ -33,13 +33,23 @@ class GPPosteriorPredictionInfo:
     predicted_loss: float
     constrained: bool  # True if a cost-feasible candidate was found
     # How many of the candidates cost within `target_flop * [1 - margin, 1]`
-    # (None in predictions memoized before it was recorded)
     num_candidates_in_band: int | None = None
+    # The central `LOSS_INTERVAL` interval of the GP posterior of the loss at the
+    # predicted config, as `PowerLawLossInfo` has it of the power law
+    predicted_loss_lower: float | None = None
+    predicted_loss_upper: float | None = None
+
+
+#: The probability mass of the loss interval of a prediction.
+LOSS_INTERVAL = 0.95
+
+#: The standard normal quantile of the bounds of the `LOSS_INTERVAL` interval.
+LOSS_INTERVAL_Z = 1.959963984540054
 
 
 #: Version of the GP model, checkpoints of other versions are refit. Version 2 can
-#: model `log(loss)`.
-GP_FIT_VERSION = 2
+#: model `log(loss)`, version 3 predicts the interval of the loss.
+GP_FIT_VERSION = 3
 
 #: Candidate sampler of a fit with a `data_parameter_name`, part of the prediction
 #: memo key so memos of other samplers aren't reused (the fit checkpoints are).
@@ -153,7 +163,8 @@ class GPPosteriorFit:
         num_candidates: int,
     ) -> tuple[dict[str, Any], float, GPPosteriorPredictionInfo]:
         """Draw Sobol candidates, evaluate the trained posterior over them, and
-        pick the optimal config at or under target_flop.
+        pick the optimal config at or under target_flop, with the `LOSS_INTERVAL`
+        interval of the posterior of its loss.
 
         With a `data_parameter_name` the candidates are drawn on the target cost (see
         `_flop_band_candidates`), otherwise uniformly over the whole search space, of
@@ -194,13 +205,16 @@ class GPPosteriorFit:
             raise ValueError("cost_estimator failed for every Sobol candidate")
 
         with torch.no_grad():
-            predicted_loss = (
-                self.gp.posterior(candidate_set.unsqueeze(-2))
-                .mean.squeeze(-1)
-                .squeeze(-1)
-            )
+            posterior = self.gp.posterior(candidate_set.unsqueeze(-2))
+            mean = posterior.mean.squeeze(-1).squeeze(-1)
+            std = posterior.variance.clamp_min(0.0).sqrt().squeeze(-1).squeeze(-1)
+        # The interval is that of the latent loss, without the observation noise
+        lower = mean - LOSS_INTERVAL_Z * std
+        upper = mean + LOSS_INTERVAL_Z * std
+        predicted_loss = mean
         if self.log_y:
-            predicted_loss = predicted_loss.exp()
+            # The median and the quantiles of the loss, as exp is monotonic
+            predicted_loss, lower, upper = mean.exp(), lower.exp(), upper.exp()
 
         lo = target_flop * (1.0 - margin)
 
@@ -241,6 +255,8 @@ class GPPosteriorFit:
             predicted_loss=best_output,
             constrained=constrained,
             num_candidates_in_band=num_in_band,
+            predicted_loss_lower=float(lower[best_idx].item()),
+            predicted_loss_upper=float(upper[best_idx].item()),
         )
         return best_config, best_output, info
 
@@ -398,15 +414,13 @@ Kernel: TypeAlias = "KernelType"
 
 
 def _model_info(
-    *, log_y: bool, prior_mean: PriorMean = "power_law", kernel: Kernel = "rbf"
+    *, log_y: bool, prior_mean: PriorMean = "power_law", kernel: Kernel = "cost_ml"
 ) -> dict[str, Any]:
     """What a checkpoint stores of the GP model, to only load matching ones."""
-    info: dict[str, Any] = {"version": GP_FIT_VERSION, "log_y": log_y}
-    # Only when not the default, so the checkpoints written before it still load
+    info: dict[str, Any] = {"version": GP_FIT_VERSION, "log_y": log_y, "kernel": kernel}
+    # Only when not the default, as the checkpoints written before it have none
     if prior_mean != "power_law":
         info["prior_mean"] = prior_mean
-    if kernel != "rbf":
-        info["kernel"] = kernel
     return info
 
 
@@ -418,23 +432,19 @@ def _train_gp(
     cost_estimator: Callable,
     log_y: bool = True,
     prior_mean: PriorMean = "power_law",
-    kernel: Kernel = "rbf",
+    kernel: Kernel = "cost_ml",
     seed: int | None = None,
 ) -> GPPosteriorFit:
     """Train a GP on observed configs/losses. Independent of any target_flop.
 
     The GP is the one `BayesianOptimization` builds with `prior_mean` and `kernel`, see
-    `make_single_obj_gp()`. With a `seed` the fit is reproducible: the `"scan"` kernel
-    initializes its projection randomly, and the fit restarts from random
-    hyperparameters when it fails. The global torch RNG is left as it was.
+    `make_single_obj_gp()`. With a `seed` the fit is reproducible, as it restarts from
+    hyperparameters sampled from their priors when it fails. The global torch RNG is
+    left as it was.
     """
     import torch
 
-    from scalefm.optimizers.models.gp import (
-        compute_scaling_hps,
-        fit_gp,
-        make_single_obj_gp,
-    )
+    from scalefm.optimizers.models.gp import fit_gp, make_single_obj_gp
     from scalefm.space import ConfigEncoder
     from scalefm.utils.power_law import fit_power_law_mean_params
 
@@ -475,7 +485,6 @@ def _train_gp(
             mean_bias=mean_params.intercept,
             log_y=log_y,
             kernel=kernel,
-            scaling_hps=compute_scaling_hps(parameters),
         )
         fit_gp(gp)
     gp.eval()
@@ -527,11 +536,11 @@ def _load_gp_fit(
     cost_estimator: Callable,
     log_y: bool = True,
     prior_mean: PriorMean = "power_law",
-    kernel: Kernel = "rbf",
+    kernel: Kernel = "cost_ml",
 ) -> GPPosteriorFit | None:
     import torch
 
-    from scalefm.optimizers.models.gp import compute_scaling_hps, make_single_obj_gp
+    from scalefm.optimizers.models.gp import make_single_obj_gp
     from scalefm.space import ConfigEncoder
 
     if not path.exists():
@@ -548,22 +557,18 @@ def _load_gp_fit(
         encoder = ConfigEncoder.from_parameters(space.searchables)
         x_train = checkpoint["x_train"]
         y_train = checkpoint["y_train"]
-        # The random init of the "scan" kernel is overwritten by the state dict, so it
-        # needn't draw from the global RNG
-        with torch.random.fork_rng(devices=[]):
-            gp = make_single_obj_gp(
-                x=x_train,
-                y=y_train,
-                encoder=encoder,
-                prior_mean=prior_mean,
-                cost_estimator=cost_estimator,
-                min_cost=checkpoint["min_flops"],
-                mean_slope=checkpoint["mean_slope"],
-                mean_bias=checkpoint["mean_bias"],
-                log_y=log_y,
-                kernel=kernel,
-                scaling_hps=compute_scaling_hps(space.searchables),
-            )
+        gp = make_single_obj_gp(
+            x=x_train,
+            y=y_train,
+            encoder=encoder,
+            prior_mean=prior_mean,
+            cost_estimator=cost_estimator,
+            min_cost=checkpoint["min_flops"],
+            mean_slope=checkpoint["mean_slope"],
+            mean_bias=checkpoint["mean_bias"],
+            log_y=log_y,
+            kernel=kernel,
+        )
         gp.load_state_dict(checkpoint["gp_state_dict"])
         gp.eval()
 
@@ -596,7 +601,7 @@ def fit_gp_posterior(  # noqa: PLR0913
     seed: int | None = None,
     log_y: bool = True,
     prior_mean: PriorMean = "power_law",
-    kernel: Kernel = "rbf",
+    kernel: Kernel = "cost_ml",
     data_parameter_name: str | None = None,
 ) -> GPPosteriorFit:
     """Fit (or load from cache) a GP posterior over `configs`/`losses`.
@@ -672,7 +677,7 @@ def fit(  # noqa: PLR0913
     override: bool = False,
     log_y: bool = True,
     prior_mean: PriorMean = "power_law",
-    kernel: Kernel = "rbf",
+    kernel: Kernel = "cost_ml",
     data_parameter_name: str | None = None,
 ) -> GPPosteriorFit:
     """`fit_gp_posterior` with its checkpoint at `gp_cache_path(cache_dir, len(configs))`.

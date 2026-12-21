@@ -100,6 +100,10 @@ include = [
 ]
 exclude = []
 
+[tool.setuptools.package-data]
+# The guide for coding agents that run ScAn-BO with the installed library
+scalefm = ["CLAUDE.md"]
+
 [build-system]
 requires = [
     "setuptools>=77",

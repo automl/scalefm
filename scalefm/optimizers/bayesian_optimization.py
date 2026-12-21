@@ -8,7 +8,6 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
-import matplotlib.pyplot as plt
 import torch
 from botorch.acquisition import LinearMCObjective
 from botorch.acquisition.logei import qLogNoisyExpectedImprovement
@@ -16,10 +15,9 @@ from botorch.utils.sampling import draw_sobol_samples
 
 from scalefm.exceptions import BudgetExhaustedError, ConstraintViolationError
 from scalefm.optimizers.models.gp import (
-    COST_KERNELS,
+    DEFAULT_KERNEL,
     KERNELS,
     LogCost,
-    compute_scaling_hps,
     cost_geometry,
     encode_constraints_func,
     encode_trials_for_gp,
@@ -27,6 +25,7 @@ from scalefm.optimizers.models.gp import (
     fit_gp,
     make_default_single_obj_gp,
     make_single_obj_gp,
+    numeric_kernel_of,
 )
 from scalefm.optimizers.optimizer import (
     ImportedConfig,
@@ -50,9 +49,12 @@ if TYPE_CHECKING:
     from scalefm.utils.cost_estimator import CostEstimator
 
 logger = logging.getLogger(__name__)
-logging.getLogger("matplotlib").setLevel(logging.ERROR)  # Suppress matplotlib debug logs
 
 INITIAL_DESIGN_OVERSAMPLING_FACTOR = 40
+
+#: The oversampling factors `_random_configs` tries in turn, until enough of the
+#: uniformly sampled configs satisfy the constraints.
+RANDOM_CONFIG_OVERSAMPLING_FACTORS = (40, 400, 4000)
 
 #: The fraction of the cost caps the acquisition is optimized below.
 ACQUISITION_COST_MARGIN = 1e-3
@@ -147,15 +149,12 @@ class BayesianOptimization(ScalingOptimizer):
     standardized outcomes, the `cost_estimator` still serving the budget schedule and
     the max cost per config."""
 
-    kernel: KernelType = "rbf"
-    """The kernel of the numerical HPs of the GP, see `KernelType`. `"rbf"` is the ARD
-    RBF kernel, one lengthscale per HP. `"scan"` adds learned directions along which HPs
-    vary jointly to it, see `ScanKernel`. `"matern_linear"` is an ARD Matern-5/2 kernel
-    plus a linear one. `"cost_ml"` is the `CostKernel` in the log cost and the iso-cost
-    coordinates, which needs a `cost_estimator` with either prior mean and a space
-    without categoricals. `"shear_ml"` is `"matern_linear"` with the Matern kernel on
-    the HPs sheared by the compute-scaling ones, see `ShearKernel`, which needs HPs
-    marked `is_compute_scaling=True` and numerical HPs that are not."""
+    kernel: KernelType = DEFAULT_KERNEL
+    """The kernel of the numerical HPs of the GP, see `KernelType`. `"cost_ml"` is the
+    `CostKernel` in the log cost and the iso-cost coordinates, which needs a
+    `cost_estimator`, with either prior mean, and a space without categoricals; without
+    either, the GP uses `"matern_linear"`. `"matern_linear"` is an ARD Matern-5/2
+    kernel plus a linear one."""
 
     budget_schedule: Literal["none", "space_expansion", "left_budget_contraction"] = (
         "none"
@@ -363,10 +362,12 @@ class BayesianOptimization(ScalingOptimizer):
     def _kernel_cost_geometry(
         self, encoder: ConfigEncoder, cost_estimator: Callable[..., float] | None
     ) -> CostGeometry | None:
-        """The cost geometry of the space for a kernel in `COST_KERNELS`, computed once,
-        as it is the same every round, see `cost_geometry()`."""
-        if self.kernel not in COST_KERNELS or cost_estimator is None:
+        """The cost geometry of the space for the `"cost_ml"` kernel, computed once, as
+        it is the same every round, see `cost_geometry()`."""
+        has_cost = cost_estimator is not None
+        if numeric_kernel_of(self.kernel, encoder, has_cost=has_cost) != "cost_ml":
             return None
+        assert cost_estimator is not None
         if self._cost_geometry is None:
             self._cost_geometry = cost_geometry(LogCost(encoder, cost_estimator))
         return self._cost_geometry
@@ -392,117 +393,6 @@ class BayesianOptimization(ScalingOptimizer):
         n: int | None = None,
     ) -> SampledConfig | list[SampledConfig]:
         return self.sample_candidates(trials, budget_info, n=n)
-
-    def _plot_extrapolation_landscape(
-        self,
-        gp: SingleTaskGP,
-        best_input_tensor: torch.Tensor,
-        bounds: torch.Tensor,
-    ) -> plt.Figure | None:
-        """Generate extrapolation landscape visualization.
-
-        Args:
-            gp: The trained Gaussian Process model.
-            best_input_tensor: The optimal input tensor found via BO.
-            bounds: The parameter bounds tensor.
-
-        Returns:
-            matplotlib Figure object or None if visualization fails.
-        """
-        try:
-            # Select dimensions to plot
-            if (
-                hasattr(self.encoder, "numeric_dims")
-                and len(self.encoder.numeric_dims) >= 2
-            ):
-                dim_x, dim_y = self.encoder.numeric_dims[0], self.encoder.numeric_dims[1]
-            else:
-                dim_x, dim_y = 0, 1
-
-            # A. Prepare training data
-            x_cpu = gp.train_inputs[0].detach().cpu()
-            y_cpu = gp.train_targets.detach().cpu()
-
-            # B. Generate meshgrid
-            n_grid = 50
-            bounds_cpu = bounds.detach().cpu()
-
-            x_vals = torch.linspace(bounds_cpu[0, dim_x], bounds_cpu[1, dim_x], n_grid)
-            y_vals = torch.linspace(bounds_cpu[0, dim_y], bounds_cpu[1, dim_y], n_grid)
-            gx, gy = torch.meshgrid(x_vals, y_vals, indexing="xy")
-
-            # Flatten grid
-            grid_flat = torch.zeros(
-                (n_grid * n_grid, bounds_cpu.shape[1]),
-                dtype=best_input_tensor.dtype,
-                device=best_input_tensor.device,
-            )
-
-            grid_flat[:] = best_input_tensor.detach()
-            grid_flat[:, dim_x] = gx.flatten()
-            grid_flat[:, dim_y] = gy.flatten()
-
-            # Predict with NaN robustness
-            with torch.no_grad():
-                posterior_grid = gp.posterior(grid_flat)
-                mean_grid = posterior_grid.mean.view(n_grid, n_grid)
-
-                # ROBUST NaN HANDLING: Replace any NaN values in grid predictions
-                if torch.isnan(mean_grid).any():
-                    y_train = gp.train_targets
-                    fill_value = torch.nanmedian(y_train).item()
-                    nan_mask = torch.isnan(mean_grid)
-                    mean_grid[nan_mask] = fill_value
-                    logger.warning(
-                        "NaN values detected in extrapolation grid "
-                        f"({nan_mask.sum().item()} values). "
-                        f"Replaced with training median ({fill_value:.6f})."
-                    )
-
-            # C. Plot
-            fig, ax = plt.subplots(figsize=(10, 7))
-
-            c = ax.contourf(
-                gx.cpu().numpy(),
-                gy.cpu().numpy(),
-                mean_grid.cpu().numpy(),
-                levels=25,
-                cmap="viridis_r",
-                alpha=0.8,
-            )
-            cbar = plt.colorbar(c)
-            cbar.set_label("Predicted Loss (Mean)", rotation=270, labelpad=15)
-
-            ax.scatter(
-                x_cpu[:, dim_x].numpy(),
-                x_cpu[:, dim_y].numpy(),
-                c=y_cpu.numpy(),
-                cmap="viridis_r",
-                edgecolors="k",
-                s=50,
-                label="Observed Data",
-            )
-
-            ax.scatter(
-                best_input_tensor[dim_x].detach().cpu().numpy(),
-                best_input_tensor[dim_y].detach().cpu().numpy(),
-                c="red",
-                marker="*",
-                s=200,
-                label="Extrapolated Optimum",
-            )
-
-            ax.set_xlabel(f"Dimension {dim_x}")
-            ax.set_ylabel(f"Dimension {dim_y}")
-            ax.set_title("GP Extrapolation Landscape")
-            ax.legend()
-
-            plt.tight_layout()
-            return fig
-
-        except Exception as e:  # noqa: BLE001
-            logger.error(f"Failed to generate extrapolation landscape: {e}")
-            return None
 
     def sample_candidates(
         self,
@@ -593,8 +483,6 @@ class BayesianOptimization(ScalingOptimizer):
             parameters = {**self.space.searchables, **self.space.fidelities}
         else:
             parameters = {**self.space.searchables}
-
-        list(parameters.keys())
 
         n_to_sample = 1 if n is None else n
 
@@ -740,7 +628,6 @@ class BayesianOptimization(ScalingOptimizer):
         n_to_acquire = n_to_sample - len(sampled_configs)
 
         geometry = self._kernel_cost_geometry(encoder, cost_estimator)
-        scaling_hps = compute_scaling_hps(parameters)
         if self.prior_mean == "zero":
             gp = make_single_obj_gp(
                 x=data.x,
@@ -752,7 +639,6 @@ class BayesianOptimization(ScalingOptimizer):
                 log_y=self.log_y,
                 kernel=self.kernel,
                 cost_geometry=geometry,
-                scaling_hps=scaling_hps,
             )
         elif cost_estimator is None:
             logger.warning(
@@ -764,7 +650,6 @@ class BayesianOptimization(ScalingOptimizer):
                 y=data.y,
                 encoder=encoder,
                 kernel=self.kernel,
-                scaling_hps=scaling_hps,
             )
         else:
             # Fit a power law to determine GP mean prior
@@ -808,7 +693,6 @@ class BayesianOptimization(ScalingOptimizer):
                 log_y=self.log_y,
                 kernel=self.kernel,
                 cost_geometry=geometry,
-                scaling_hps=scaling_hps,
             )
         fit_gp(gp)
 
@@ -1079,16 +963,28 @@ def _random_configs(
 ) -> list[dict[str, Any]]:
     """`n` configs sampled uniformly at random that satisfy the constraints, as in the
     initial design.
+
+    The constraints, e.g. the cost cap of a budget schedule late in a run, may leave
+    only a small part of the space feasible. So more configs are drawn until `n` satisfy
+    them, `n` times each of `RANDOM_CONFIG_OVERSAMPLING_FACTORS` in turn, before this
+    raises the `ConstraintViolationError` of the last try.
     """
-    return make_initial_design(
-        parameters=parameters,
-        encoder=encoder,
-        sampler="uniform",
-        sample_size=n,
-        sample_prior_first=False,
-        constraints_func=constraints_func,
-        oversampling_factor=INITIAL_DESIGN_OVERSAMPLING_FACTOR,
-    )
+    error: ConstraintViolationError | None = None
+    for factor in RANDOM_CONFIG_OVERSAMPLING_FACTORS:
+        try:
+            return make_initial_design(
+                parameters=parameters,
+                encoder=encoder,
+                sampler="uniform",
+                sample_size=n,
+                sample_prior_first=False,
+                constraints_func=constraints_func,
+                oversampling_factor=factor,
+            )
+        except ConstraintViolationError as e:
+            error = e
+    assert error is not None
+    raise error
 
 
 def _feasible_candidates(

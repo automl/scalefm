@@ -166,6 +166,14 @@ To run it locally instead, see the [tutorials folder](tutorials/).
 - **[Scaling study of an OpenCLIP VLM](scalefm_examples/real_world/vlm_openclip/):** vision and text towers of varying width and depth, each trained in a Slurm job sized to its GPU memory needs.
 - **[Distributed training](scalefm_examples/efficiency/):** evaluate configurations with DDP or FSDP, in native PyTorch or PyTorch Lightning.
 
+### Coding agents
+
+ScaleFM ships [a guide for coding agents](scalefm/CLAUDE.md) such as Claude Code on running a ScAn-BO scaling study: what to ask for, a complete script, the rules that keep the study valid and what to report. To give your agent the guide, add a line `@<path>` to your project's `CLAUDE.md`, with the path the following command prints:
+
+```bash
+python -c "import pathlib, scalefm; print(pathlib.Path(scalefm.__file__).with_name('CLAUDE.md'))"
+```
+
 ### Documentation
 
 - **[Getting started](https://automl.github.io/scalefm/latest/getting_started/)**

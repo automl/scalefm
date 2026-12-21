@@ -44,7 +44,9 @@ class Prediction:
     target_cost: float
     loss: float | None = None
     loss_interval: tuple[float, float] | None = None
-    """The `(lower, upper)` bounds of `loss`, if the predictor has them."""
+    """The `(lower, upper)` bounds of the central 95% interval of `loss`, if the
+    predictor has them: of the power law fit for `power_law`, of the GP posterior at
+    the predicted config for `gp_posterior`."""
     n_params: float | None = None
     n_data: float | None = None
     config: dict[str, Any] | None = None
@@ -125,7 +127,7 @@ def fit_and_predict(  # noqa: PLR0913
     seed: int = 0,
     cache_dir: Path | None = None,
     prior_mean: gp.PriorMean = "power_law",
-    kernel: gp.Kernel = "rbf",
+    kernel: gp.Kernel = "cost_ml",
     data_parameter_name: str | None = None,
 ) -> list[Prediction]:
     """Fit `predictor_type` once per target on all the rows and predict at every budget.
@@ -133,9 +135,8 @@ def fit_and_predict(  # noqa: PLR0913
     The coarse POWER_LAW fit uses `learning_curve_rows` when there are any. GP_POSTERIOR
     fits a single GP that answers every target, and needs `space` and `cost_estimator`.
     Its prior mean and kernel are `prior_mean` and `kernel`, the ones the optimizer
-    acquired the rows with, and
-    it draws its candidates on the target cost when given the `data_parameter_name`,
-    the parameter that sets the amount of training data.
+    acquired the rows with, and it draws its candidates on the target cost when given
+    the `data_parameter_name`, the parameter that sets the amount of training data.
     """
     targets = list(dict.fromkeys(targets))
     for target in targets:
@@ -188,7 +189,7 @@ def _fit(  # noqa: PLR0913
     seed: int,
     cache_dir: Path | None,
     prior_mean: gp.PriorMean = "power_law",
-    kernel: gp.Kernel = "rbf",
+    kernel: gp.Kernel = "cost_ml",
     data_parameter_name: str | None = None,
 ) -> dict[Target, Any]:
     """One fit per target, a GP_POSTERIOR fit is shared by every target."""
@@ -254,9 +255,10 @@ def _fill(
     info: Any
     if target == Target.LOSS:
         prediction.loss, info = module.predict_loss(fit, flops)
-        if isinstance(info, power_law.PowerLawLossInfo):
-            bounds = (info.predicted_loss_lower, info.predicted_loss_upper)
-            prediction.loss_interval = (min(bounds), max(bounds))
+        if isinstance(info, power_law.PowerLawLossInfo | gp.GPPosteriorPredictionInfo):
+            lower, upper = info.predicted_loss_lower, info.predicted_loss_upper
+            if lower is not None and upper is not None:
+                prediction.loss_interval = (min(lower, upper), max(lower, upper))
     elif target == Target.COARSE and is_gp:
         if params_estimator is None:
             raise ValueError("GP_POSTERIOR coarse prediction needs a params_estimator.")

@@ -320,6 +320,45 @@ def test_predict_gp_posterior_from_a_run(tmp_path: Path) -> None:
     assert prediction.config["n_params"] == pytest.approx(prediction.n_params)
 
 
+def test_predict_draws_the_gp_fit_of_the_run_out_to_the_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scalefm.plot import scaling_plots
+
+    fits = {}
+    plot = scaling_plots.plot_loss_over_cost
+
+    def capture(runs, metric, cost, fit, *args, **kwargs):
+        fits[metric, cost] = fit
+        return plot(runs, metric, cost, fit, *args, **kwargs)
+
+    monkeypatch.setattr(scaling_plots, "plot_loss_over_cost", capture)
+    monkeypatch.setattr(scaling_plots, "NUM_GP_FIT_POINTS", 4)
+    root = tmp_path / "run"
+    _import_run(root, n=15, report_scale=True)
+    target = 1e17
+    (prediction,) = scalefm.predict(
+        root,
+        target,
+        predictor="gp_posterior",
+        params_estimator=lambda n_params: n_params,
+        cost_estimator=_flops,
+        data_parameter_name="n_data",
+    )
+    assert prediction.config is not None
+    assert 0.9 * target <= _flops(**prediction.config) <= target
+
+    fit = fits["loss", "cost"]
+    line, at_target = fit[~fit["target"]], fit[fit["target"]]
+    # The fit and its interval reach the target
+    assert line["cost"].max() == pytest.approx(target)
+    assert (line["loss_lower"] <= line["loss"]).all()
+    assert (line["loss"] <= line["loss_upper"]).all()
+    # The GP is fitted and searched as `predict()` does, on the target cost
+    assert at_target["loss"].item() == pytest.approx(prediction.loss)
+    assert at_target["n_params"].item() == pytest.approx(prediction.config["n_params"])
+
+
 def test_gp_posterior_checkpoint_only_loads_with_the_same_log_y(
     tmp_path: Path,
 ) -> None:
@@ -372,41 +411,9 @@ def test_gp_posterior_with_the_zero_prior_mean_of_the_optimizer(tmp_path: Path) 
     assert gp._load_gp_fit(path, 12, prior_mean="zero", **load_kwargs) is None
 
 
-def test_gp_posterior_with_the_scan_kernel_of_the_optimizer(tmp_path: Path) -> None:
-    from scalefm.optimizers.models.gp import ScanKernel
-
-    rows = _synthetic(n=12)
-    kwargs = {
-        "space": SPACE,
-        "configs": _configs(rows),
-        "losses": [r[2] for r in rows],
-        "cost_estimator": _flops,
-        "cache_dir": tmp_path,
-        "seed": 1,
-    }
-    fit = gp.fit(**kwargs, kernel="scan")
-    assert isinstance(fit.gp.covar_module, ScanKernel)
-
-    # The checkpoint of one kernel never loads as the other
-    path = gp.gp_cache_path(tmp_path, 12)
-    load_kwargs = {"space": SPACE, "cost_estimator": _flops}
-    assert gp._load_gp_fit(path, 12, **load_kwargs) is None
-    reloaded = gp._load_gp_fit(path, 12, kernel="scan", **load_kwargs)
-    assert reloaded is not None
-    assert isinstance(reloaded.gp.covar_module, ScanKernel)
-    target = 1e17
-    reloaded.seed = 1
-    assert reloaded.predict(target)[1] == pytest.approx(fit.predict(target)[1])
-
-    # Refitting with the "rbf" kernel replaces it
-    rbf_fit = gp.fit(**kwargs)
-    assert not isinstance(rbf_fit.gp.covar_module, ScanKernel)
-    assert gp._load_gp_fit(path, 12, kernel="scan", **load_kwargs) is None
-
-
 @pytest.mark.parametrize("kernel", ["matern_linear", "cost_ml"])
 @pytest.mark.parametrize("prior_mean", ["power_law", "zero"])
-def test_gp_posterior_with_the_new_kernels_survives_a_checkpoint(
+def test_gp_posterior_with_the_kernels_survives_a_checkpoint(
     tmp_path: Path, kernel: str, prior_mean: str
 ) -> None:
     import torch
@@ -430,9 +437,9 @@ def test_gp_posterior_with_the_new_kernels_survives_a_checkpoint(
 
     path = gp.gp_cache_path(tmp_path, 12)
     load_kwargs = {"space": SPACE, "cost_estimator": _flops, "prior_mean": prior_mean}
-    # The checkpoint of one kernel never loads as another
-    assert gp._load_gp_fit(path, 12, **load_kwargs) is None
-    assert gp._load_gp_fit(path, 12, kernel="scan", **load_kwargs) is None
+    # The checkpoint of one kernel never loads as the other
+    other = "matern_linear" if kernel == "cost_ml" else "cost_ml"
+    assert gp._load_gp_fit(path, 12, kernel=other, **load_kwargs) is None
     reloaded = gp._load_gp_fit(path, 12, kernel=kernel, **load_kwargs)
     assert reloaded is not None
     assert isinstance(reloaded.gp.covar_module, kernel_type)
@@ -452,85 +459,7 @@ def test_gp_posterior_with_the_new_kernels_survives_a_checkpoint(
     assert reloaded.predict(target)[1] == pytest.approx(fit.predict(target)[1])
 
 
-#: A space with an lr whose optimum moves with the model size, for the "shear_ml" kernel
-SHEAR_SPACE = SearchSpace(
-    {
-        "n_params": HPOFloat(1e6, 1e9, log=True, is_compute_scaling=True),
-        "n_data": HPOFloat(1e8, 1e11, log=True, is_compute_scaling=True),
-        "lr": HPOFloat(1e-5, 1e-1, log=True),
-    }
-)
-
-
-def _shear_flops(n_params: float, n_data: float, **_: float) -> float:
-    return _flops(n_params, n_data)
-
-
-def _shear_configs(n: int, seed: int) -> tuple[list[dict[str, float]], list[float]]:
-    rng = np.random.default_rng(seed)
-    configs = [
-        {**config, "lr": float(10 ** rng.uniform(-5, -1))}
-        for config in _configs(_synthetic(n=n, seed=seed))
-    ]
-    losses = [
-        TRUE_LAW.E
-        + TRUE_LAW.A / c["n_params"] ** TRUE_LAW.alpha
-        + TRUE_LAW.B / c["n_data"] ** TRUE_LAW.beta
-        # The best lr falls as n_params^-0.5
-        + 0.1 * (np.log10(c["lr"]) + 0.5 * np.log10(c["n_params"])) ** 2
-        for c in configs
-    ]
-    return configs, losses
-
-
-@pytest.mark.parametrize("prior_mean", ["power_law", "zero"])
-def test_gp_posterior_with_the_shear_kernel_survives_a_checkpoint(
-    tmp_path: Path, prior_mean: str
-) -> None:
-    import torch
-    from gpytorch.kernels import AdditiveKernel
-
-    from scalefm.optimizers.models.gp import ShearKernel
-
-    configs, losses = _shear_configs(n=12, seed=0)
-    fit = gp.fit(
-        space=SHEAR_SPACE,
-        configs=configs,
-        losses=losses,
-        cost_estimator=_shear_flops,
-        cache_dir=tmp_path,
-        seed=1,
-        prior_mean=prior_mean,
-        kernel="shear_ml",
-    )
-    covar = fit.gp.covar_module
-    assert isinstance(covar, AdditiveKernel)
-    shear = covar.kernels[0]
-    assert isinstance(shear, ShearKernel)
-    # The scaling HPs of the space, not every HP
-    index = fit.encoder.index_of
-    assert shear.scale_idx == sorted([index["n_params"], index["n_data"]])
-    assert shear.other_idx == [index["lr"]]
-
-    path = gp.gp_cache_path(tmp_path, 12)
-    load_kwargs = {
-        "space": SHEAR_SPACE,
-        "cost_estimator": _shear_flops,
-        "prior_mean": prior_mean,
-    }
-    assert gp._load_gp_fit(path, 12, kernel="matern_linear", **load_kwargs) is None
-    reloaded = gp._load_gp_fit(path, 12, kernel="shear_ml", **load_kwargs)
-    assert reloaded is not None
-    assert torch.equal(reloaded.gp.covar_module.kernels[0].shear, shear.shear.detach())
-    x = fit.encoder.encode(_shear_configs(n=40, seed=1)[0])
-    with torch.no_grad():
-        mean = fit.gp.posterior(x).mean
-        reloaded_mean = reloaded.gp.posterior(x).mean
-    assert torch.isfinite(mean).all()
-    assert torch.allclose(mean, reloaded_mean)
-
-
-def test_gp_posterior_scan_kernel_fit_is_reproducible_per_seed() -> None:
+def test_gp_posterior_fit_is_reproducible_per_seed() -> None:
     import torch
 
     rows = _synthetic(n=12)
@@ -539,10 +468,9 @@ def test_gp_posterior_scan_kernel_fit_is_reproducible_per_seed() -> None:
         "configs": _configs(rows),
         "losses": [r[2] for r in rows],
         "cost_estimator": _flops,
-        "kernel": "scan",
     }
-    # The random init of the projection is seeded by the study seed, not taken from
-    # the global RNG, which is left as it was
+    # The fit is seeded by the study seed, not by the global RNG, which is left as it
+    # was
     torch.manual_seed(0)
     first = gp.fit(**kwargs, seed=1)
     after_first = torch.rand(1)
@@ -550,10 +478,44 @@ def test_gp_posterior_scan_kernel_fit_is_reproducible_per_seed() -> None:
     second = gp.fit(**kwargs, seed=1)
     torch.manual_seed(0)
     assert torch.equal(torch.rand(1), after_first)
-
-    first_projection = first.gp.covar_module.projection.detach()
-    assert torch.allclose(first_projection, second.gp.covar_module.projection.detach())
     assert first.predict(1e17)[1] == pytest.approx(second.predict(1e17)[1])
+
+
+def test_gp_posterior_predicts_the_interval_of_the_loss() -> None:
+    # Runs of up to 1e17 FLOPs
+    rows = [row for row in _synthetic(n=100) if row[3] <= 1e17]
+    assert len(rows) >= 10
+    fit = gp.fit(
+        space=SPACE,
+        configs=_configs(rows),
+        losses=[r[2] for r in rows],
+        cost_estimator=_flops,
+        seed=1,
+    )
+    fit.seed = 1
+    widths = []
+    for target in (1e16, 1e20):
+        loss, info = gp.predict_loss(fit, target)
+        assert info.predicted_loss_lower is not None
+        assert info.predicted_loss_upper is not None
+        assert 0 < info.predicted_loss_lower < loss < info.predicted_loss_upper
+        widths.append(info.predicted_loss_upper / info.predicted_loss_lower)
+    # Wider far beyond the observed costs
+    assert widths[1] > widths[0]
+
+    (prediction,) = fit_and_predict(
+        PredictorTypes.GP_POSTERIOR,
+        [1e20],
+        targets=[Target.LOSS],
+        rows=rows,
+        configs=_configs(rows),
+        space=SPACE,
+        cost_estimator=_flops,
+        seed=1,
+    )
+    assert prediction.loss_interval is not None
+    lower, upper = prediction.loss_interval
+    assert lower < prediction.loss < upper
 
 
 def test_solve_data_reaches_the_budget_from_below() -> None:

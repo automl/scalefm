@@ -71,7 +71,7 @@ def _bo(  # noqa: C901, PLR0912
         "none", "space_expansion", "left_budget_contraction"
     ] = "none",
     prior_mean: Literal["power_law", "zero"] = "power_law",
-    kernel: KernelType = "rbf",
+    kernel: KernelType = "cost_ml",
     target_cost: float | None = None,
     cost_weighted: bool = True,
     global_optima: bool = False,
@@ -105,8 +105,8 @@ def _bo(  # noqa: C901, PLR0912
             of the objective.
         prior_mean: The prior mean of the GP, the power law in the cost or zero, see
             `BayesianOptimization.prior_mean`.
-        kernel: The kernel of the numerical HPs of the GP, see
-            `BayesianOptimization.kernel`.
+        kernel: The kernel of the numerical HPs of the GP, `"cost_ml"` in the cost of
+            a config or `"matern_linear"`, see `BayesianOptimization.kernel`.
         budget_schedule: How the max cost of a sampled config follows the spent cost
             budget, see `BayesianOptimization.budget_schedule`.
         target_cost: The cost the ScAn acquisitions (`"IT-SCAN-JES"`,
@@ -120,8 +120,8 @@ def _bo(  # noqa: C901, PLR0912
         cost_offset: The decades added to the `log10` cost above the cheapest config
             in that cost weighting, see `BayesianOptimization.cost_offset`.
         epsilon: The probability that a config after the initial design is sampled
-            uniformly at random, under the same constraints, instead of from the GP.
-            `0` turns it off.
+            uniformly at random, under the same constraints, instead of from the GP,
+            see `BayesianOptimization.epsilon`. `0` turns it off.
 
     Raises:
         ValueError: if initial_design_size < 1
@@ -454,7 +454,7 @@ def bayesian_optimization(
         "none", "space_expansion", "left_budget_contraction"
     ] = "none",
     prior_mean: Literal["power_law", "zero"] = "power_law",
-    kernel: KernelType = "rbf",
+    kernel: KernelType = "cost_ml",
     target_cost: float | None = None,
     cost_weighted: bool = True,
     global_optima: bool = False,
@@ -481,6 +481,13 @@ def bayesian_optimization(
     `evaluate_pipeline` function. By specifying `#!python cost_aware=True`,
     the optimizer will attempt to balance getting the best result while
     minimizing the cost.
+
+    By default the GP has the power law in the cost as its prior mean
+    (`prior_mean="power_law"`) and the `"cost_ml"` kernel in the log cost of a config,
+    which both need the `cost_estimator` given to `scalefm.acquire()`. Without it the
+    GP has a constant mean and the `"matern_linear"` kernel, which it also uses in
+    spaces with categorical HPs. After the initial design, each config is sampled at
+    random with probability `epsilon`, 0.2 by default.
 
     If you have _priors_, use
     [`random_search`][scalefm.optimizers.algorithms.random_search] with
@@ -518,8 +525,8 @@ def bayesian_optimization(
             of the objective.
         prior_mean: The prior mean of the GP, the power law in the cost or zero, see
             `BayesianOptimization.prior_mean`.
-        kernel: The kernel of the numerical HPs of the GP, see
-            `BayesianOptimization.kernel`.
+        kernel: The kernel of the numerical HPs of the GP, `"cost_ml"` in the cost of
+            a config or `"matern_linear"`, see `BayesianOptimization.kernel`.
         budget_schedule: How the max cost of a sampled config follows the spent cost
             budget, see `BayesianOptimization.budget_schedule`. Needs a
             `cost_estimator` and a cost budget given to `scalefm.acquire()`.
@@ -535,8 +542,8 @@ def bayesian_optimization(
         cost_offset: The decades added to the `log10` cost above the cheapest config
             in that cost weighting, see `BayesianOptimization.cost_offset`.
         epsilon: The probability that a config after the initial design is sampled
-            uniformly at random, under the same constraints, instead of from the GP.
-            `0` turns it off.
+            uniformly at random, under the same constraints, instead of from the GP,
+            see `BayesianOptimization.epsilon`. `0` turns it off.
     """
     if isinstance(pipeline_space, PipelineSpace):
         converted_space = convert_scalefm_to_classic_search_space(pipeline_space)

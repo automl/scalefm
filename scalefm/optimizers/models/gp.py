@@ -217,173 +217,43 @@ class PowerLawMean(GpMean):
 
 #: The covariance of the numerical HPs of the GP, see `_numeric_kernel()`:
 #:
-#: * `"rbf"`: the ARD RBF kernel with the dimension scaled lengthscale prior.
-#: * `"scan"`: the `ScanKernel`.
 #: * `"matern_linear"`: the ARD Matern-5/2 kernel with the dimension scaled lengthscale
 #:   prior plus a linear kernel `v x^T x'` on the encoded HPs, which keeps a linear
 #:   trend away from the data, where a stationary kernel falls back to the prior mean.
 #: * `"cost_ml"`: the `CostKernel`, in the log cost and the iso-cost coordinates. It
-#:   needs the cost of a config, a `cost_estimator`, whatever the prior mean.
-#: * `"shear_ml"`: the `ShearKernel`, the ARD Matern-5/2 kernel on the sheared HPs, plus
-#:   the linear kernel of `"matern_linear"`. It needs the names of the compute-scaling
-#:   HPs (`is_compute_scaling=True`), see `compute_scaling_hps()`.
-KernelType = Literal["rbf", "scan", "matern_linear", "cost_ml", "shear_ml"]
+#:   needs the cost of a config, a `cost_estimator`, whatever the prior mean, and a
+#:   space without categoricals. Without either, the GP uses `"matern_linear"`, see
+#:   `numeric_kernel_of()`.
+KernelType = Literal["matern_linear", "cost_ml"]
 
 #: The names of `KernelType`.
 KERNELS: tuple[str, ...] = get_args(KernelType)
 
-#: The kernels that need the cost of a config, a `cost_estimator`.
-COST_KERNELS: frozenset[str] = frozenset({"cost_ml"})
+#: The kernel of `BayesianOptimization` and of the `"gp_posterior"` predictor.
+DEFAULT_KERNEL: KernelType = "cost_ml"
 
 
-class ScanKernel(Kernel):
-    """An RBF kernel with the Mahalanobis metric `M = diag(lengthscale)^-2 + L L^T`.
+def numeric_kernel_of(
+    kernel: KernelType, encoder: ConfigEncoder, *, has_cost: bool
+) -> KernelType:
+    """The kernel the GP uses for the numerical HPs of `encoder` when asked for `kernel`.
 
-    `k(x, x') = exp(-(x - x')^T M (x - x') / 2)`, with the ARD lengthscales and a learned
-    projection `L` of shape `(d, rank)`. The diagonal is the ARD RBF kernel, the low
-    rank term adds `rank` directions along which HPs vary jointly, e.g. a learning rate
-    whose optimum shifts with the model size. A negative `M[i, j]` makes moving HPs `i`
-    and `j` together cheap, a positive one trading one off against the other.
-
-    The projection is initialized randomly around zero, at the scale of the inverse
-    lengthscales, as `L = 0` is a stationary point of the marginal likelihood the fit
-    can't leave, and a zero mean normal prior shrinks it towards the ARD RBF kernel. A
-    tighter init or prior collapses `L` to zero, i.e. to the ARD RBF kernel.
+    `"cost_ml"` needs the cost of a config (`has_cost`) and a space without
+    categoricals, as the cost estimator needs the whole config. Without either, it is
+    `"matern_linear"`, the same kernel without the cost coordinates.
     """
-
-    has_lengthscale = True
-
-    def __init__(
-        self,
-        ard_num_dims: int,
-        rank: int = 1,
-        *,
-        active_dims: Sequence[int] | None = None,
-        projection_prior_scale: float = 3.0,
-        projection_init_scale: float = 1.0,
-    ) -> None:
-        lengthscale_prior = LogNormalPrior(
-            loc=math.sqrt(2) + math.log(ard_num_dims) * 0.5, scale=math.sqrt(3)
-        )  # As in get_covar_module_with_dim_scaled_prior()
-        super().__init__(
-            ard_num_dims=ard_num_dims,
-            active_dims=active_dims,  # type: ignore[arg-type]
-            lengthscale_prior=lengthscale_prior,
-            # As `get_covar_module_with_dim_scaled_prior()`, for numerical stability
-            lengthscale_constraint=gpytorch.constraints.GreaterThan(
-                2.5e-2, transform=None, initial_value=lengthscale_prior.mode
-            ),
-        )
-        self.rank = rank
-        self.register_parameter(
-            "projection",
-            nn.Parameter(projection_init_scale * torch.randn(ard_num_dims, rank)),
-        )
-        self.register_prior(
-            "projection_prior",
-            NormalPrior(0.0, projection_prior_scale),
-            lambda module: module.projection,
-        )
-
-    def _features(self, x: torch.Tensor) -> torch.Tensor:
-        """`[x / lengthscale, x @ L]`, whose squared euclidean distances are the
-        Mahalanobis ones of `x` with the metric `M`."""
-        projection = self.projection.to(x)
-        return torch.cat([x.div(self.lengthscale), x @ projection], dim=-1)
-
-    def forward(  # The signature of `Kernel.forward()`
-        self,
-        x1: torch.Tensor,
-        x2: torch.Tensor,
-        diag: bool = False,  # noqa: FBT001, FBT002
-        **params: Any,
-    ) -> torch.Tensor:
-        sq_dist = self.covar_dist(
-            self._features(x1), self._features(x2), square_dist=True, diag=diag, **params
-        )
-        return sq_dist.div(-2).exp()
-
-    def metric(self) -> torch.Tensor:
-        """The Mahalanobis metric `M` of shape `(d, d)`."""
-        inv_sq_lengthscale = self.lengthscale.reshape(-1).pow(-2)
-        return torch.diag(inv_sq_lengthscale) + self.projection @ self.projection.T
+    if kernel == "cost_ml" and (not has_cost or _categorical_columns(encoder)):
+        return "matern_linear"
+    return kernel
 
 
-class ShearKernel(Kernel):
-    """The ARD Matern-5/2 kernel on the sheared HPs `z = (x_s, x_h - A x_s)`, the
-    non-linear part of the `"shear_ml"` kernel (which adds a linear kernel to it).
-
-    `x_s` are the compute-scaling HPs (model size and data), `x_h` the others (lr, batch
-    size, ...). Each non-scaling HP is measured relative to a learned linear function of
-    the scaling HPs, which in log-encoded HPs is a power law: the encoded `h` is constant
-    along `h ∝ prod_j s_j^(a_j)`. The metric is `M = T^T diag(lengthscale)^-2 T` with
-    `T = [[I, 0], [-A, I]]`. Unlike the `ScanKernel` metric
-    `diag(lengthscale)^-2 + L L^T`, it can lengthen the correlation along a diagonal:
-    the valley along which the optimum of `h` moves with scale. Unlike the `CostKernel`
-    drift, each scaling HP has its own exponent, e.g. an lr that follows the width but
-    not the data.
-
-    `A`, of shape `(len(x_h), len(x_s))`, starts at 0, the base kernel itself, with the
-    zero mean normal prior of scale `shear_prior_scale`. The base kernel is botorch's
-    ARD Matern-5/2 kernel with the dimension scaled lengthscale prior, as in
-    `"matern_linear"`. The columns `scale_idx` index the inputs the kernel is given,
-    i.e. its `active_dims`.
-    """
-
-    def __init__(
-        self,
-        ard_num_dims: int,
-        scale_idx: Sequence[int],
-        *,
-        active_dims: Sequence[int] | None = None,
-        shear_prior_scale: float = 1.0,
-    ) -> None:
-        super().__init__(active_dims=active_dims)  # type: ignore[arg-type]
-        scale = sorted(set(scale_idx))
-        if not scale or not all(0 <= i < ard_num_dims for i in scale):
-            raise ValueError(
-                f"The shear kernel needs compute-scaling HPs among its {ard_num_dims}"
-                f" inputs, got the columns {list(scale_idx)}."
-            )
-        self.scale_idx = scale
-        self.other_idx = [i for i in range(ard_num_dims) if i not in scale]
-        self.register_parameter(
-            "shear", nn.Parameter(torch.zeros(len(self.other_idx), len(self.scale_idx)))
-        )
-        self.register_prior(
-            "shear_prior",
-            NormalPrior(0.0, shear_prior_scale),
-            lambda module: module.shear,
-        )
-        self.base = get_covar_module_with_dim_scaled_prior(
-            ard_num_dims=ard_num_dims, use_rbf_kernel=False
-        )
-
-    def transform(self, x: torch.Tensor) -> torch.Tensor:
-        """The sheared HPs `z = (x_s, x_h - A x_s)` of `x`, scaling HPs first."""
-        xs, xh = x[..., self.scale_idx], x[..., self.other_idx]
-        return torch.cat([xs, xh - xs @ self.shear.to(x).T], dim=-1)
-
-    def forward(  # The signature of `Kernel.forward()`
-        self,
-        x1: torch.Tensor,
-        x2: torch.Tensor,
-        diag: bool = False,  # noqa: FBT001, FBT002
-        **params: Any,
-    ) -> torch.Tensor:
-        return self.base.forward(
-            self.transform(x1), self.transform(x2), diag=diag, **params
-        )
-
-
-def compute_scaling_hps(parameters: Mapping[str, Any]) -> tuple[str, ...]:
-    """The names of the HPs of `parameters` marked `is_compute_scaling=True`, the ones
-    the `"shear_ml"` kernel shears the others with."""
-    return tuple(
-        name
-        for name, parameter in parameters.items()
-        if getattr(parameter, "is_compute_scaling", False)
-    )
+def _categorical_columns(encoder: ConfigEncoder) -> list[int]:
+    """The encoded columns of the categorical HPs of `encoder`."""
+    return [
+        encoder.index_of[name]
+        for name, transformer in encoder.transformers.items()
+        if isinstance(transformer, CategoricalToIntegerTransformer)
+    ]
 
 
 @dataclass(frozen=True)
@@ -555,22 +425,14 @@ def _numeric_kernel(
     *,
     log_cost: LogCost | None = None,
     geometry: CostGeometry | None = None,
-    scale_idx: Sequence[int] = (),
 ) -> Kernel:
     """The kernel `kernel` of the numerical HPs at `active_dims`, see `KernelType`.
 
     The `"cost_ml"` kernel needs `log_cost` and a space without categoricals, i.e. no
     `active_dims`. Its `geometry` is computed from `log_cost` when not given, see
-    `cost_geometry()`. The `"shear_ml"` kernel needs `scale_idx`, the columns of the
-    compute-scaling HPs among the numerical ones, and at least one other numerical HP.
+    `cost_geometry()`.
     """
     match kernel:
-        case "scan":
-            return ScanKernel(ard_num_dims=ard_num_dims, active_dims=active_dims)
-        case "rbf":
-            return get_covar_module_with_dim_scaled_prior(
-                ard_num_dims=ard_num_dims, active_dims=active_dims
-            )
         case "matern_linear":
             return AdditiveKernel(
                 get_covar_module_with_dim_scaled_prior(
@@ -594,23 +456,11 @@ def _numeric_kernel(
             if geometry is None:
                 geometry = cost_geometry(log_cost)
             return CostKernel(ard_num_dims, log_cost, geometry)
-        case "shear_ml":
-            if not scale_idx or len(set(scale_idx)) >= ard_num_dims:
-                raise ValueError(
-                    "The 'shear_ml' kernel shears the numerical HPs that are not"
-                    " compute-scaling with those that are, it needs both, got the"
-                    f" compute-scaling columns {list(scale_idx)} of {ard_num_dims}."
-                    " Mark the compute-scaling HPs with `is_compute_scaling=True`."
-                )
-            return AdditiveKernel(
-                ShearKernel(ard_num_dims, scale_idx, active_dims=active_dims),
-                LinearKernel(active_dims=active_dims),  # type: ignore[arg-type]
-            )
         case _:
             raise ValueError(f"Unknown kernel {kernel!r}, expected one of {KERNELS}.")
 
 
-def make_default_single_obj_gp(  # noqa: C901
+def make_default_single_obj_gp(
     x: torch.Tensor,
     y: torch.Tensor,
     encoder: ConfigEncoder,
@@ -621,10 +471,9 @@ def make_default_single_obj_gp(  # noqa: C901
     mean_slope: float = -0.5,
     mean_bias: float = 5.0,
     log_y: bool = False,
-    kernel: KernelType = "rbf",
+    kernel: KernelType = "matern_linear",
     cost_geometry: CostGeometry | None = None,
     power_law_mean: bool = True,
-    scaling_hps: Sequence[str] = (),
 ) -> SingleTaskGP:
     """Default GP for single objective optimization.
 
@@ -632,11 +481,11 @@ def make_default_single_obj_gp(  # noqa: C901
     `loss = 10 ** (mean_slope * log10(cost) + mean_bias)`, transformed like the
     outcomes, see `PowerLawMean`. It is not used for purely categorical spaces.
 
-    `kernel` is the covariance of the numerical HPs, see `KernelType`. The kernels in
-    `COST_KERNELS` need the `cost_estimator`, even without `power_law_mean`, and take
-    the `cost_geometry` of the space, computed when not given, see `cost_geometry()`.
-    The `"shear_ml"` kernel needs `scaling_hps`, the names of the compute-scaling HPs,
-    see `compute_scaling_hps()`; the other kernels ignore them.
+    `kernel` is the covariance of the numerical HPs, see `KernelType`, unused in purely
+    categorical spaces. The `"cost_ml"` kernel needs the `cost_estimator`, even without
+    `power_law_mean`, and takes the `cost_geometry` of the space, computed when not
+    given, see `cost_geometry()`. Without a `cost_estimator` or in a space with
+    categoricals, the GP uses `"matern_linear"` instead, see `numeric_kernel_of()`.
 
     With `log_y`, the GP models `log(y)`, when all `y` are positive, and the caller has
     to exponentiate its predictions back. The returned GP has `log_y` set to whether it
@@ -654,23 +503,8 @@ def make_default_single_obj_gp(  # noqa: C901
     if y_transform is None:
         y_transform = Standardize(m=1)
 
-    numerics: list[int] = []
-    categoricals: list[int] = []
-    for hp_name, transformer in encoder.transformers.items():
-        if isinstance(transformer, CategoricalToIntegerTransformer):
-            categoricals.append(encoder.index_of[hp_name])
-        else:
-            numerics.append(encoder.index_of[hp_name])
-
-    # The columns of the compute-scaling HPs among the numerical ones, the inputs of
-    # the numerical kernel
-    scale_idx = tuple(
-        sorted(
-            numerics.index(encoder.index_of[name])
-            for name in set(scaling_hps)
-            if name in encoder.index_of and encoder.index_of[name] in numerics
-        )
-    )
+    categoricals = _categorical_columns(encoder)
+    numerics = [i for i in range(len(encoder.domains)) if i not in categoricals]
 
     log_cost = None
     if cost_estimator is not None and len(numerics) > 0:
@@ -679,10 +513,6 @@ def make_default_single_obj_gp(  # noqa: C901
 
     # Purely categorical
     if len(numerics) == 0:
-        if kernel != "rbf":
-            raise ValueError(
-                f"The kernel {kernel!r} models numerical HPs, but the space has none."
-            )
         gp = SingleTaskGP(
             train_X=x,
             train_Y=y,
@@ -692,19 +522,20 @@ def make_default_single_obj_gp(  # noqa: C901
         gp.log_y = log_y
         return gp
 
+    numeric_kernel = numeric_kernel_of(kernel, encoder, has_cost=log_cost is not None)
+    if numeric_kernel != kernel:
+        logger.warning(
+            f"The {kernel!r} kernel needs a cost estimator and a space without"
+            f" categoricals, the GP uses the {numeric_kernel!r} kernel instead."
+        )
+
     # Purely vectorial
     if len(categoricals) == 0:
-        # The default kernel of `SingleTaskGP` is the "rbf" one, batched per outcome
-        covar_module = (
-            None
-            if kernel == "rbf"
-            else _numeric_kernel(
-                kernel,
-                len(numerics),
-                log_cost=log_cost,
-                geometry=cost_geometry,
-                scale_idx=scale_idx,
-            )
+        covar_module = _numeric_kernel(
+            numeric_kernel,
+            len(numerics),
+            log_cost=log_cost,
+            geometry=cost_geometry,
         )
         gp = SingleTaskGP(
             train_X=x, train_Y=y, covar_module=covar_module, outcome_transform=y_transform
@@ -719,14 +550,7 @@ def make_default_single_obj_gp(  # noqa: C901
         )
 
     # Mixed
-    numeric_kernel = _numeric_kernel(
-        kernel,
-        len(numerics),
-        tuple(numerics),
-        log_cost=log_cost,
-        geometry=cost_geometry,
-        scale_idx=scale_idx,
-    )
+    numeric_covar = _numeric_kernel(numeric_kernel, len(numerics), tuple(numerics))
     cat_kernel = default_categorical_kernel(
         len(categoricals), active_dims=tuple(categoricals)
     )
@@ -742,12 +566,10 @@ def make_default_single_obj_gp(  # noqa: C901
     # to essentially be guess at random. This is a lot more stable but likely not as
     # good...
     # TODO: Figure out how to improve stability of this.
-    kernel = numeric_kernel + cat_kernel
-
     gp = SingleTaskGP(
         train_X=x,
         train_Y=y,
-        covar_module=kernel,
+        covar_module=numeric_covar + cat_kernel,
         outcome_transform=y_transform,
     )
     return _with_power_law_mean(
@@ -771,9 +593,8 @@ def make_single_obj_gp(
     mean_slope: float = -0.5,
     mean_bias: float = 5.0,
     log_y: bool = False,
-    kernel: KernelType = "rbf",
+    kernel: KernelType = DEFAULT_KERNEL,
     cost_geometry: CostGeometry | None = None,
-    scaling_hps: Sequence[str] = (),
 ) -> SingleTaskGP:
     """The GP of `BayesianOptimization` with the prior mean `prior_mean`, so that
     predictors can model the observations with the GP the optimizer acquired them with.
@@ -781,22 +602,20 @@ def make_single_obj_gp(
     `"power_law"` is `make_default_single_obj_gp()` with the power law in the cost,
     `"zero"` a zero mean of the standardized outcomes instead, the power law arguments
     then being unused, and the `cost_estimator` too unless the kernel needs it.
-    `kernel` is the covariance of the numerical HPs, see `KernelType`, `cost_geometry`
-    that of the kernels in the cost and `scaling_hps` the compute-scaling HPs of the
-    `"shear_ml"` kernel, see `make_default_single_obj_gp()`.
+    `kernel` is the covariance of the numerical HPs, see `KernelType`, and
+    `cost_geometry` that of the `"cost_ml"` kernel, see `make_default_single_obj_gp()`.
     """
     if prior_mean == "zero":
         gp = make_default_single_obj_gp(
             x=x,
             y=y,
             encoder=encoder,
-            # Only for a kernel in the cost, not for the mean
-            cost_estimator=cost_estimator if kernel in COST_KERNELS else None,
+            # Only for the kernel in the cost, not for the mean
+            cost_estimator=cost_estimator if kernel == "cost_ml" else None,
             log_y=log_y,
             kernel=kernel,
             cost_geometry=cost_geometry,
             power_law_mean=False,
-            scaling_hps=scaling_hps,
         )
         # Not the learned constant mean `SingleTaskGP` defaults to
         gp.mean_module = ZeroMean()
@@ -812,7 +631,6 @@ def make_single_obj_gp(
         log_y=log_y,
         kernel=kernel,
         cost_geometry=cost_geometry,
-        scaling_hps=scaling_hps,
     )
 
 
@@ -1249,21 +1067,10 @@ def fit_and_acquire_from_gp(
                 "If providing costs, you must provide `cost_percentage_used`."
             )
 
-        # We simply ignore missing costs when training the cost GP.
-        missing_costs = torch.isnan(costs)
-        if missing_costs.any():
+        if torch.isnan(costs).any():
             raise ValueError(
-                "Must have at least some configurations reported with a cost"
-                " if using costs with a GP."
+                "Every configuration has to report a cost when using costs with a GP."
             )
-
-        if missing_costs.any():
-            not_missing_mask = ~missing_costs
-            x_train_cost = x_train[not_missing_mask]
-            y_train_cost = costs[not_missing_mask]
-        else:
-            x_train_cost = x_train
-            y_train_cost = costs
 
         if costs_on_log_scale:
             transform = ChainedOutcomeTransform(
@@ -1274,10 +1081,7 @@ def fit_and_acquire_from_gp(
             transform = Standardize(m=1)
 
         cost_gp = make_default_single_obj_gp(
-            x_train_cost,
-            y_train_cost,
-            encoder=encoder,
-            y_transform=transform,
+            x_train, costs, encoder=encoder, y_transform=transform
         )
         fit_gp(cost_gp)
         acquisition = cost_cooled_acq(

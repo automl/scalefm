@@ -5,6 +5,7 @@ import time
 import pytest
 import torch
 
+from scalefm.exceptions import ConstraintViolationError
 from scalefm.optimizers import bayesian_optimization as bo_module
 from scalefm.optimizers.algorithms import bayesian_optimization
 from scalefm.optimizers.models.gp import (
@@ -174,6 +175,35 @@ def test_epsilon_zero_acquires_every_config_after_the_initial_design_from_the_gp
     _run(_epsilon_optimizer(0.0), steps=6)
     # 4 initial design configs, then 2 rounds of the GP
     assert calls == [1, 1]
+
+
+def test_epsilon_finds_random_configs_in_a_small_feasible_region() -> None:
+    # 0.5% of the space is feasible: 40 draws per config, as for the initial design,
+    # mostly miss it
+    parameters = {"x": HPOFloat(0.0, 1.0), "y": HPOFloat(0.0, 1.0)}
+    encoder = ConfigEncoder.from_parameters(parameters)
+
+    def constraint(config: dict) -> float:
+        return 0.005 - config["x"]
+
+    def initial_design_config() -> None:
+        make_initial_design(
+            parameters=parameters,
+            encoder=encoder,
+            sampler="uniform",
+            sample_size=1,
+            sample_prior_first=False,
+            constraints_func=constraint,
+            oversampling_factor=bo_module.INITIAL_DESIGN_OVERSAMPLING_FACTOR,
+        )
+
+    torch.manual_seed(0)
+    with pytest.raises(ConstraintViolationError):  # noqa: PT012
+        for _ in range(20):
+            initial_design_config()
+    for _ in range(20):
+        (config,) = bo_module._random_configs(parameters, encoder, 1, constraint)
+        assert constraint(config) >= 0
 
 
 @pytest.mark.parametrize("epsilon", [-0.1, 1.5])
