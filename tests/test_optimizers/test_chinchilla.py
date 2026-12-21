@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import itertools
+import math
 import time
 
 import matplotlib as mpl
@@ -243,3 +245,200 @@ def test_learning_curves_are_used_by_approach1() -> None:
         "flops_vs_data",
         "flops_vs_loss_with_lc",
     ]
+
+
+def _rows(configs) -> list[tuple[int, int, int]]:
+    return [(c["width"], c["depth"], c["n_data"]) for c in configs]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "n_configs", "digest"),
+    [
+        (
+            {"strategy": "approach1", "data_multipliers": [1, 5, 20, 80]},
+            27,
+            "70088ac4e2a29c41",
+        ),
+        ({"strategy": "approach2"}, 73, "bc274b3e4d24a7ca"),
+    ],
+)
+def test_walk_is_the_default_and_lays_out_what_it_did(kwargs, n_configs, digest) -> None:
+    # The digests are of the walk before `model_set` was added
+    import hashlib
+    import json
+
+    optimizer = _optimizer(**kwargs)
+    assert optimizer.model_set == "walk"
+    optimizer({}, BUDGET)
+    rows = _rows(optimizer.config_list)
+    assert len(rows) == n_configs
+    assert hashlib.sha256(json.dumps(rows).encode()).hexdigest()[:16] == digest
+
+
+def _shape(width: int, depth: int) -> float:
+    return width / depth
+
+
+LADDER_KWARGS = [
+    {"strategy": "approach1", "data_multipliers": [1, 5, 20, 80]},
+    {"strategy": "approach2"},
+    {"strategy": "approach1", "data_multipliers": [1, 5, 20, 80], "shape_fn": _shape},
+    {"strategy": "approach2", "shape_fn": _shape, "reference_shape": 16.0},
+]
+
+
+@pytest.mark.parametrize("kwargs", LADDER_KWARGS)
+@pytest.mark.parametrize("budget", [1e11, 1e12])
+def test_ladder_spends_the_budget_on_the_largest_models(kwargs, budget) -> None:
+    optimizer = _optimizer(model_set="ladder", **kwargs)
+    optimizer({}, BudgetInfo(total_cost_to_spend=budget))
+    configs = optimizer.config_list
+    flops = [_flops_of(c) for c in configs]
+
+    assert budget * 0.95 <= sum(flops) <= budget
+    assert max(flops) <= MAX_COST_PER_CONFIG
+    assert len({tuple(sorted(c.items())) for c in configs}) == len(configs)
+    for config in configs:
+        assert 1_000 <= config["n_data"] <= 50_000
+    # Everything that is not scaled is drawn once and held fixed
+    assert len({(c["lr"], c["opt"], c["dataset"]) for c in configs}) == 1
+    # The largest rung is laid out
+    sizes = {_n_params(c["width"], c["depth"]) for c in configs}
+    assert max(sizes) * optimizer.ladder_ratio > _largest_usable(optimizer)
+    assert len(sizes) > 5
+
+
+def _largest_usable(optimizer: ChinchillaGuidedScaling) -> float:
+    """The largest model of the grid with a configuration the strategy may lay out."""
+    grid = optimizer._model_params_grid()
+    largest = 0.0
+    for width in grid["width"]:
+        for depth in grid["depth"]:
+            n_params = _n_params(width, depth)
+            if optimizer.strategy == "approach1":
+                n_data = [int(n_params * m) for m in optimizer.data_multipliers]
+            else:  # Any data on the top ISO-FLOP level, which is the max cost
+                n_data = [1_000]
+            if any(
+                1_000 <= d <= 50_000 and _flops(width, depth, d) <= MAX_COST_PER_CONFIG
+                for d in n_data
+            ):
+                largest = max(largest, n_params)
+    return largest
+
+
+def test_ladder_rungs_hold_models_of_a_size_nearest_to_the_reference_first() -> None:
+    optimizer = _optimizer(
+        model_set="ladder", shape_fn=_shape, reference_shape=16.0, ladder_ratio=1.5
+    )
+    rungs = optimizer._ladder(
+        {"lr": 1e-3, "opt": "adam", "dataset": "toy"}, lambda _: True
+    )
+    sizes = [[model.n_params for model in rung] for rung in rungs]
+    assert sum(map(len, sizes)) == len(optimizer._model_params_grid()["width"]) * 8
+    for rung in sizes:
+        assert max(rung) / min(rung) < 1.5
+    for low, high in itertools.pairwise(sizes):
+        assert max(low) < min(high)
+    for rung in rungs:
+        distances = [model.distance for model in rung]
+        assert distances == sorted(distances)
+        assert all(
+            model.distance == pytest.approx(abs(model.shape - math.log(16.0)))
+            for model in rung
+        )
+
+
+def test_ladder_without_shape_fn_prefers_balanced_models() -> None:
+    optimizer = _optimizer(model_set="ladder")
+    rungs = optimizer._ladder(
+        {"lr": 1e-3, "opt": "adam", "dataset": "toy"}, lambda _: True
+    )
+    for rung in rungs:
+        assert [m.distance for m in rung] == sorted(m.distance for m in rung)
+
+
+def test_ladder_refines_the_data_when_the_models_run_out() -> None:
+    # Few models: the grid of `depth` has a single point
+    space = SearchSpace(
+        {
+            "width": HPOInteger(8, 16, is_compute_scaling=True),
+            "depth": HPOConstant(2),
+            "n_data": HPOInteger(1_000, 50_000, is_compute_scaling=True),
+            "lr": HPOFloat(1e-5, 1e-1, log=True),
+        }
+    )
+    optimizer, _ = load_optimizer(
+        (
+            "chinchilla",
+            {
+                "strategy": "approach1",
+                "data_parameter_name": "n_data",
+                "params_estimator": _n_params,
+                "data_multipliers": [4, 64],
+                "model_set": "ladder",
+            },
+        ),
+        space,
+        cost_estimator=CostEstimator.from_callable(_flops),
+        max_cost_per_config=MAX_COST_PER_CONFIG,
+    )
+    optimizer({}, BudgetInfo(total_cost_to_spend=1e9))
+    ratios = {c["n_data"] / _n_params(c["width"], 2) for c in optimizer.config_list}
+    # The refined multipliers lie between 4 and 64
+    assert any(4.5 < ratio < 60 for ratio in ratios)
+    assert sum(_flops_of({**c, "depth": 2}) for c in optimizer.config_list) <= 1e9
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"model_set": "grid"}, "`model_set` must be"),
+        ({"ladder_ratio": 1.0}, "`ladder_ratio` must be above 1"),
+        ({"reference_shape": 0.0}, "`reference_shape` must be positive"),
+    ],
+)
+def test_ladder_options_are_validated(kwargs, match) -> None:
+    with pytest.raises(ValueError, match=match):
+        _optimizer(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"strategy": "approach1", "data_multipliers": [1, 5, 20, 80]},
+        {"strategy": "approach2"},
+    ],
+)
+def test_ladder_lays_out_no_config_twice_on_a_coarse_data_grid(kwargs) -> None:
+    # Few models and data that takes only powers of 2: the levels are refined again
+    # and again, and neighbouring levels put a model on the same data value. The grid
+    # search would evaluate such a config only once, and spend less than the budget
+    space = SearchSpace(
+        {
+            "width": HPOInteger(8, 64, log=True, log_base=2, is_compute_scaling=True),
+            "depth": HPOInteger(1, 4, log=True, log_base=2, is_compute_scaling=True),
+            "n_data": HPOInteger(
+                1_024, 65_536, log=True, log_base=2, is_compute_scaling=True
+            ),
+            "lr": HPOFloat(1e-5, 1e-1, log=True),
+        }
+    )
+    optimizer, _ = load_optimizer(
+        (
+            "chinchilla",
+            {
+                "data_parameter_name": "n_data",
+                "params_estimator": _n_params,
+                "model_set": "ladder",
+                **kwargs,
+            },
+        ),
+        space,
+        cost_estimator=CostEstimator.from_callable(_flops),
+        max_cost_per_config=MAX_COST_PER_CONFIG,
+    )
+    optimizer({}, BUDGET)
+    configs = optimizer.config_list
+    assert len(configs) > 10
+    assert len({tuple(sorted(c.items())) for c in configs}) == len(configs)

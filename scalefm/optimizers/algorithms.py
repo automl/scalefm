@@ -45,6 +45,7 @@ from scalefm.space.scalefm_spaces.scalefm_space import (
 )
 
 if TYPE_CHECKING:
+    from scalefm.optimizers.models.gp import KernelType
     from scalefm.space import SearchSpace
 
 
@@ -61,14 +62,21 @@ def _bo(  # noqa: C901, PLR0912
     device: torch.device | str | None,
     num_restarts: int = 20,
     n_initial_start_points: int | None = 256,
-    acquisition_func_type: Literal["EI", "IT-JES", "IT-MES", "IT-SCAN-JES"] = "EI",
+    acquisition_func_type: Literal[
+        "EI", "IT-JES", "IT-MES", "IT-SCAN-JES", "IT-SCAN-MES"
+    ] = "EI",
     constraints_func: Callable[[Mapping[str, Any]], float] | None = None,
     log_y: bool = True,
     budget_schedule: Literal[
         "none", "space_expansion", "left_budget_contraction"
     ] = "none",
     prior_mean: Literal["power_law", "zero"] = "power_law",
+    kernel: KernelType = "cost_ml",
     target_cost: float | None = None,
+    cost_weighted: bool = True,
+    global_optima: bool = False,
+    cost_offset: float = 1.0,
+    epsilon: float = 0.2,
 ) -> BayesianOptimization:
     """Initialise the BO loop.
 
@@ -97,10 +105,23 @@ def _bo(  # noqa: C901, PLR0912
             of the objective.
         prior_mean: The prior mean of the GP, the power law in the cost or zero, see
             `BayesianOptimization.prior_mean`.
+        kernel: The kernel of the numerical HPs of the GP, `"cost_ml"` in the cost of
+            a config or `"matern_linear"`, see `BayesianOptimization.kernel`.
         budget_schedule: How the max cost of a sampled config follows the spent cost
             budget, see `BayesianOptimization.budget_schedule`.
-        target_cost: The cost the `"IT-SCAN-JES"` acquisition samples the optima
-            around, which it needs.
+        target_cost: The cost the ScAn acquisitions (`"IT-SCAN-JES"`,
+            `"IT-SCAN-MES"`) sample the optima around, which they need.
+        cost_weighted: Whether the ScAn acquisitions (`"IT-SCAN-JES"`,
+            `"IT-SCAN-MES"`) divide their information gain by the normalized log cost
+            of a config, see `BayesianOptimization.cost_weighted`.
+        global_optima: Whether the ScAn acquisitions sample the optima over the whole
+            space instead of near `target_cost`, see
+            `BayesianOptimization.global_optima`.
+        cost_offset: The decades added to the `log10` cost above the cheapest config
+            in that cost weighting, see `BayesianOptimization.cost_offset`.
+        epsilon: The probability that a config after the initial design is sampled
+            uniformly at random, under the same constraints, instead of from the GP,
+            see `BayesianOptimization.epsilon`. `0` turns it off.
 
     Raises:
         ValueError: if initial_design_size < 1
@@ -164,7 +185,12 @@ def _bo(  # noqa: C901, PLR0912
         log_y=log_y,
         prior_mean=prior_mean,
         budget_schedule=budget_schedule,
+        kernel=kernel,
         target_cost=target_cost,
+        cost_weighted=cost_weighted,
+        global_optima=global_optima,
+        cost_offset=cost_offset,
+        epsilon=epsilon,
     )
 
 
@@ -420,13 +446,20 @@ def bayesian_optimization(
     num_restarts: int = 20,
     n_initial_start_points: int | None = 256,
     constraints_func: Callable[[Mapping[str, Any]], float] | None = None,
-    acquisition_func_type: Literal["EI", "IT-JES", "IT-MES", "IT-SCAN-JES"] = "EI",
+    acquisition_func_type: Literal[
+        "EI", "IT-JES", "IT-MES", "IT-SCAN-JES", "IT-SCAN-MES"
+    ] = "EI",
     log_y: bool = True,
     budget_schedule: Literal[
         "none", "space_expansion", "left_budget_contraction"
     ] = "none",
     prior_mean: Literal["power_law", "zero"] = "power_law",
+    kernel: KernelType = "cost_ml",
     target_cost: float | None = None,
+    cost_weighted: bool = True,
+    global_optima: bool = False,
+    cost_offset: float = 1.0,
+    epsilon: float = 0.2,
     sample_prior_first: bool = False,
 ) -> BayesianOptimization:
     """Models the relation between hyperparameters in your `pipeline_space`
@@ -448,6 +481,13 @@ def bayesian_optimization(
     `evaluate_pipeline` function. By specifying `#!python cost_aware=True`,
     the optimizer will attempt to balance getting the best result while
     minimizing the cost.
+
+    By default the GP has the power law in the cost as its prior mean
+    (`prior_mean="power_law"`) and the `"cost_ml"` kernel in the log cost of a config,
+    which both need the `cost_estimator` given to `scalefm.acquire()`. Without it the
+    GP has a constant mean and the `"matern_linear"` kernel, which it also uses in
+    spaces with categorical HPs. After the initial design, each config is sampled at
+    random with probability `epsilon`, 0.2 by default.
 
     If you have _priors_, use
     [`random_search`][scalefm.optimizers.algorithms.random_search] with
@@ -485,12 +525,25 @@ def bayesian_optimization(
             of the objective.
         prior_mean: The prior mean of the GP, the power law in the cost or zero, see
             `BayesianOptimization.prior_mean`.
+        kernel: The kernel of the numerical HPs of the GP, `"cost_ml"` in the cost of
+            a config or `"matern_linear"`, see `BayesianOptimization.kernel`.
         budget_schedule: How the max cost of a sampled config follows the spent cost
             budget, see `BayesianOptimization.budget_schedule`. Needs a
             `cost_estimator` and a cost budget given to `scalefm.acquire()`.
         sample_prior_first: Whether the first config is the center of the space.
-        target_cost: The cost the `"IT-SCAN-JES"` acquisition samples the optima
-            around, which it needs.
+        target_cost: The cost the ScAn acquisitions (`"IT-SCAN-JES"`,
+            `"IT-SCAN-MES"`) sample the optima around, which they need.
+        cost_weighted: Whether the ScAn acquisitions (`"IT-SCAN-JES"`,
+            `"IT-SCAN-MES"`) divide their information gain by the normalized log cost
+            of a config, see `BayesianOptimization.cost_weighted`.
+        global_optima: Whether the ScAn acquisitions sample the optima over the whole
+            space instead of near `target_cost`, see
+            `BayesianOptimization.global_optima`.
+        cost_offset: The decades added to the `log10` cost above the cheapest config
+            in that cost weighting, see `BayesianOptimization.cost_offset`.
+        epsilon: The probability that a config after the initial design is sampled
+            uniformly at random, under the same constraints, instead of from the GP,
+            see `BayesianOptimization.epsilon`. `0` turns it off.
     """
     if isinstance(pipeline_space, PipelineSpace):
         converted_space = convert_scalefm_to_classic_search_space(pipeline_space)
@@ -541,8 +594,13 @@ def bayesian_optimization(
         acquisition_func_type=acquisition_func_type,
         log_y=log_y,
         prior_mean=prior_mean,
+        kernel=kernel,
         budget_schedule=budget_schedule,
         target_cost=target_cost,
+        cost_weighted=cost_weighted,
+        global_optima=global_optima,
+        cost_offset=cost_offset,
+        epsilon=epsilon,
     )
 
 
@@ -631,6 +689,10 @@ def chinchilla(
     data_multipliers: Sequence[float] | None = None,
     iso_flop_steps: int = 10,
     candidates_per_iso_flop: int = 10,
+    model_set: Literal["walk", "ladder"] = "walk",
+    shape_fn: Callable[..., float] | None = None,
+    reference_shape: float | None = None,
+    ladder_ratio: float = 2 ** (1 / 4),
 ) -> ChinchillaGuidedScaling:
     """Chinchilla guided scaling, following
     [Training Compute-Optimal Large Language Models](https://arxiv.org/abs/2203.15556).
@@ -683,6 +745,22 @@ def chinchilla(
         iso_flop_steps: The number of ISO-FLOP levels of `"approach2"`.
         candidates_per_iso_flop: How many configurations to place on an ISO-FLOP
             level.
+        model_set: Which models the configurations are laid out on.
+
+            * `"walk"`: one path through the grid of the model-scaling parameters,
+                that grows one of them per step. It ends at the top of the grid, so
+                it may spend only a part of the budget.
+            * `"ladder"`: every model of the grid that fits `max_cost_per_config`,
+                in rungs of `ladder_ratio` in parameter count, filled pass by pass
+                from the largest rung, the model nearest to `reference_shape` first,
+                until the budget is spent. If the models run out first, the data
+                multipliers (`"approach1"`) or the ISO-FLOP levels (`"approach2"`)
+                are refined.
+        shape_fn: Called as `shape_fn(**config)`, returns the shape of the model,
+            such as its ratio of width to depth, to order the models of a rung.
+        reference_shape: The `shape_fn` value the models of a rung should be near,
+            by default the geometric middle of the shapes of the grid.
+        ladder_ratio: The ratio of parameter counts between neighbouring rungs.
     """
     if isinstance(pipeline_space, PipelineSpace):
         converted_space = convert_scalefm_to_classic_search_space(pipeline_space)
@@ -701,6 +779,10 @@ def chinchilla(
         data_multipliers=data_multipliers,
         iso_flop_steps=iso_flop_steps,
         candidates_per_iso_flop=candidates_per_iso_flop,
+        model_set=model_set,
+        shape_fn=shape_fn,
+        reference_shape=reference_shape,
+        ladder_ratio=ladder_ratio,
     )
 
 

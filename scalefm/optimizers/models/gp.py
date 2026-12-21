@@ -11,7 +11,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import reduce
 from itertools import product
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, get_args
 
 import gpytorch.constraints
 import numpy as np
@@ -33,12 +33,21 @@ from botorch.optim.initializers import initialize_q_batch
 from botorch.optim.utils import fix_features
 from botorch.utils.sampling import draw_sobol_samples
 from gpytorch import ExactMarginalLogLikelihood
-from gpytorch.kernels import ScaleKernel
+from gpytorch.kernels import (
+    AdditiveKernel,
+    Kernel,
+    LinearKernel,
+    RBFKernel,
+    ScaleKernel,
+)
 from gpytorch.means import (
     Mean as GpMean,
     ZeroMean,
 )
+from gpytorch.priors import LogNormalPrior, NormalPrior
 from gpytorch.utils.warnings import NumericalWarning
+from linear_operator.utils.errors import NotPSDError
+from torch import nn
 
 from scalefm.exceptions import ConstraintViolationError
 from scalefm.optimizers.acquisition import (
@@ -206,6 +215,251 @@ class PowerLawMean(GpMean):
         return transformed.squeeze(-1)
 
 
+#: The covariance of the numerical HPs of the GP, see `_numeric_kernel()`:
+#:
+#: * `"matern_linear"`: the ARD Matern-5/2 kernel with the dimension scaled lengthscale
+#:   prior plus a linear kernel `v x^T x'` on the encoded HPs, which keeps a linear
+#:   trend away from the data, where a stationary kernel falls back to the prior mean.
+#: * `"cost_ml"`: the `CostKernel`, in the log cost and the iso-cost coordinates. It
+#:   needs the cost of a config, a `cost_estimator`, whatever the prior mean, and a
+#:   space without categoricals. Without either, the GP uses `"matern_linear"`, see
+#:   `numeric_kernel_of()`.
+KernelType = Literal["matern_linear", "cost_ml"]
+
+#: The names of `KernelType`.
+KERNELS: tuple[str, ...] = get_args(KernelType)
+
+#: The kernel of `BayesianOptimization` and of the `"gp_posterior"` predictor.
+DEFAULT_KERNEL: KernelType = "cost_ml"
+
+
+def numeric_kernel_of(
+    kernel: KernelType, encoder: ConfigEncoder, *, has_cost: bool
+) -> KernelType:
+    """The kernel the GP uses for the numerical HPs of `encoder` when asked for `kernel`.
+
+    `"cost_ml"` needs the cost of a config (`has_cost`) and a space without
+    categoricals, as the cost estimator needs the whole config. Without either, it is
+    `"matern_linear"`, the same kernel without the cost coordinates.
+    """
+    if kernel == "cost_ml" and (not has_cost or _categorical_columns(encoder)):
+        return "matern_linear"
+    return kernel
+
+
+def _categorical_columns(encoder: ConfigEncoder) -> list[int]:
+    """The encoded columns of the categorical HPs of `encoder`."""
+    return [
+        encoder.index_of[name]
+        for name, transformer in encoder.transformers.items()
+        if isinstance(transformer, CategoricalToIntegerTransformer)
+    ]
+
+
+@dataclass(frozen=True)
+class CostGeometry:
+    """The cost direction and range of a space, see `cost_geometry()`."""
+
+    slope: torch.Tensor
+    """The slope of the least-squares linear fit of `log10` cost on the encoded HPs,
+    of shape `(d,)`."""
+    log_cost_range: tuple[float, float]
+    """The `(min, max)` `log10` cost of the sample."""
+
+    @property
+    def direction(self) -> torch.Tensor:
+        """The cost direction, the unit vector along `slope`."""
+        return self.slope / self.slope.norm()
+
+
+def cost_geometry(log_cost: LogCost, n: int = 4096) -> CostGeometry:
+    """The cost direction and range of the space of `log_cost`, from `n` uniform
+    random encoded configs.
+
+    The direction is the slope of the least-squares linear fit of `log10` cost on the
+    encoded HPs (integer HPs snap to a grid on decode, so local finite differences are
+    mostly zero). The range is the `(min, max)` `log10` cost of the sample. The sample
+    is drawn from a private generator with a fixed seed, so the geometry is the same
+    for every call and the global RNG is left as it was.
+    """
+    d = len(log_cost.encoder.domains)
+    generator = torch.Generator().manual_seed(0)
+    x = torch.rand(n, d, dtype=torch.float64, generator=generator)
+    y = log_cost.evaluate(x)
+    design = torch.cat([x, torch.ones(n, 1, dtype=x.dtype)], dim=1)
+    coef = torch.linalg.lstsq(design, y.unsqueeze(-1)).solution.squeeze(-1)[:d]
+    return CostGeometry(slope=coef, log_cost_range=(float(y.min()), float(y.max())))
+
+
+class CostKernel(Kernel):
+    """A kernel in cost coordinates: the log cost `t` and the iso-cost coordinates `u`.
+
+    `t = (log10 C(x) - lo) / (hi - lo)` is the exact log cost of a config, scaled by the
+    cost range `(lo, hi)` of the space. `u = x - (x . c) c` removes the cost direction
+    `c` (the linear fit of `log10` cost, see `cost_geometry()`), leaving the moves at
+    about fixed cost: the split of compute between model and data, the shape, and every
+    non-scaling HP. Each of them may drift with cost, `u~ = u - a t`: the optimum of an
+    HP (or of the split) moves along a power law of the compute. Then
+
+        k(x, x') = k_t(t, t') k_u(u~, u~') + v_1 t t' + v_2 (t u~)^T (t' u~')
+
+    with an RBF `k_t` whose lengthscale prior favours long ranges (the landscape over
+    `u` carries across scale), an ARD Matern-5/2 `k_u` with botorch's dimension scaled
+    prior, and the drift `a` starting at 0 with the zero mean normal prior of scale
+    `drift_prior_scale`. `v_1 t t'` is the trend along cost, `v_2 (t u~)^T (t' u~')` the
+    iso-cost tilt whose slope grows with cost.
+
+    `t` takes its values from the cost estimator, its gradient in `x` from the linear fit
+    of the log cost (a straight-through estimate), so that the acquisition can be
+    optimized by gradient without a finite difference per point and HP.
+
+    The cost estimator needs the whole encoded config, so the kernel is for purely
+    numerical spaces only: gpytorch hands a kernel with `active_dims` only those.
+    """
+
+    def __init__(
+        self,
+        ard_num_dims: int,
+        log_cost: LogCost,
+        geometry: CostGeometry,
+        *,
+        drift_prior_scale: float = 1.0,
+    ) -> None:
+        super().__init__()
+        object.__setattr__(self, "log_cost", log_cost)  # Not a module, not saved
+        lo, hi = geometry.log_cost_range
+        if not hi > lo:
+            raise ValueError(
+                f"The cost range of the space ({lo}, {hi}) is empty, the 'cost_ml'"
+                " kernel needs configs of different cost."
+            )
+        self.t_lo, self.t_hi = lo, hi
+        # Not persistent: rebuilt from the space with the kernel, not loaded with it
+        self.register_buffer(
+            "c_dir", geometry.direction.to(torch.float64), persistent=False
+        )
+        self.register_buffer(
+            "t_slope", (geometry.slope / (hi - lo)).to(torch.float64), persistent=False
+        )
+        self.register_parameter("drift", nn.Parameter(torch.zeros(ard_num_dims)))
+        self.register_prior(
+            "drift_prior",
+            NormalPrior(0.0, drift_prior_scale),
+            lambda module: module.drift,
+        )
+        self.k_t = RBFKernel(
+            lengthscale_prior=LogNormalPrior(loc=0.0, scale=0.75),
+            lengthscale_constraint=gpytorch.constraints.GreaterThan(
+                0.05, transform=None, initial_value=1.0
+            ),
+        )
+        self.k_u = get_covar_module_with_dim_scaled_prior(
+            ard_num_dims=ard_num_dims, use_rbf_kernel=False
+        )
+        self.register_parameter("raw_variance", nn.Parameter(torch.zeros(2)))
+        self.register_constraint("raw_variance", gpytorch.constraints.Positive())
+
+    @property
+    def variance(self) -> torch.Tensor:
+        """The variances `(v_1, v_2)` of the linear terms."""
+        return self.raw_variance_constraint.transform(self.raw_variance)
+
+    def log_cost_coordinate(self, x: torch.Tensor) -> torch.Tensor:
+        """The scaled log cost `t` of `x` of shape `(..., d)`, of shape `(...)`."""
+        log10_cost = self.log_cost.evaluate(x.reshape(-1, x.shape[-1]))
+        t = (log10_cost.view(x.shape[:-1]) - self.t_lo) / (self.t_hi - self.t_lo)
+        if torch.is_grad_enabled() and x.requires_grad:
+            # The exact value, with the gradient of the linear fit
+            linear = x @ self.t_slope.to(x)
+            t = t + (linear - linear.detach())
+        return t
+
+    def coords(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """`(t, u~)` of `x`, of shapes `(..., n, 1)` and `(..., n, d)`."""
+        t = self.log_cost_coordinate(x).unsqueeze(-1)
+        c = self.c_dir.to(x)
+        u = x - (x @ c).unsqueeze(-1) * c
+        return t, u - t * self.drift.to(x)
+
+    def forward(  # The signature of `Kernel.forward()`
+        self,
+        x1: torch.Tensor,
+        x2: torch.Tensor,
+        diag: bool = False,  # noqa: FBT001, FBT002
+        **params: Any,
+    ) -> torch.Tensor:
+        t1, u1 = self.coords(x1)
+        t2, u2 = self.coords(x2)
+        k = self.k_t.forward(t1, t2, diag=diag) * self.k_u.forward(u1, u2, diag=diag)
+        v = self.variance.to(x1)
+        for var, (f1, f2) in zip(v, [(t1, t2), (t1 * u1, t2 * u2)], strict=True):
+            k = k + var * ((f1 * f2).sum(-1) if diag else f1 @ f2.transpose(-1, -2))
+        return k
+
+
+#: The errors of a GP fit after which botorch retries it from hyperparameters sampled
+#: from their priors, see `fit_gp()`: a covariance that is not positive definite
+#: (botorch's default), and any other linear algebra error, e.g. of the SVD gpytorch
+#: runs to add the low rank linear term of the `"matern_linear"` kernel, which fails
+#: once the line search reaches non-finite hyperparameters.
+FIT_RETRY_ERRORS: tuple[type[Exception], ...] = (NotPSDError, torch.linalg.LinAlgError)
+
+
+def fit_gp(gp: SingleTaskGP) -> None:
+    """Fit the hyperparameters of `gp` by maximizing the marginal likelihood.
+
+    `fit_gpytorch_mll()`, which retries a failed fit from hyperparameters sampled from
+    their priors up to 5 times, on any of the `FIT_RETRY_ERRORS`. A fit without errors
+    is the same as with `fit_gpytorch_mll()` alone.
+    """
+    fit_gpytorch_mll(
+        ExactMarginalLogLikelihood(likelihood=gp.likelihood, model=gp),
+        caught_exception_types=FIT_RETRY_ERRORS,
+    )
+
+
+def _numeric_kernel(
+    kernel: KernelType,
+    ard_num_dims: int,
+    active_dims: tuple[int, ...] | None = None,
+    *,
+    log_cost: LogCost | None = None,
+    geometry: CostGeometry | None = None,
+) -> Kernel:
+    """The kernel `kernel` of the numerical HPs at `active_dims`, see `KernelType`.
+
+    The `"cost_ml"` kernel needs `log_cost` and a space without categoricals, i.e. no
+    `active_dims`. Its `geometry` is computed from `log_cost` when not given, see
+    `cost_geometry()`.
+    """
+    match kernel:
+        case "matern_linear":
+            return AdditiveKernel(
+                get_covar_module_with_dim_scaled_prior(
+                    ard_num_dims=ard_num_dims,
+                    use_rbf_kernel=False,
+                    active_dims=active_dims,
+                ),
+                LinearKernel(active_dims=active_dims),  # type: ignore[arg-type]
+            )
+        case "cost_ml":
+            if active_dims is not None:
+                raise NotImplementedError(
+                    "The 'cost_ml' kernel needs the whole encoded config for its cost,"
+                    " it supports purely numerical spaces only."
+                )
+            if log_cost is None:
+                raise ValueError(
+                    "The 'cost_ml' kernel needs the cost of a config, give the GP a"
+                    " `cost_estimator`."
+                )
+            if geometry is None:
+                geometry = cost_geometry(log_cost)
+            return CostKernel(ard_num_dims, log_cost, geometry)
+        case _:
+            raise ValueError(f"Unknown kernel {kernel!r}, expected one of {KERNELS}.")
+
+
 def make_default_single_obj_gp(
     x: torch.Tensor,
     y: torch.Tensor,
@@ -217,12 +471,21 @@ def make_default_single_obj_gp(
     mean_slope: float = -0.5,
     mean_bias: float = 5.0,
     log_y: bool = False,
+    kernel: KernelType = "matern_linear",
+    cost_geometry: CostGeometry | None = None,
+    power_law_mean: bool = True,
 ) -> SingleTaskGP:
     """Default GP for single objective optimization.
 
-    With a `cost_estimator`, the prior mean is the power law `loss = 10 ** (mean_slope *
-    log10(cost) + mean_bias)`, transformed like the outcomes, see `PowerLawMean`. It is
-    not used for purely categorical spaces.
+    With a `cost_estimator` and `power_law_mean`, the prior mean is the power law
+    `loss = 10 ** (mean_slope * log10(cost) + mean_bias)`, transformed like the
+    outcomes, see `PowerLawMean`. It is not used for purely categorical spaces.
+
+    `kernel` is the covariance of the numerical HPs, see `KernelType`, unused in purely
+    categorical spaces. The `"cost_ml"` kernel needs the `cost_estimator`, even without
+    `power_law_mean`, and takes the `cost_geometry` of the space, computed when not
+    given, see `cost_geometry()`. Without a `cost_estimator` or in a space with
+    categoricals, the GP uses `"matern_linear"` instead, see `numeric_kernel_of()`.
 
     With `log_y`, the GP models `log(y)`, when all `y` are positive, and the caller has
     to exponentiate its predictions back. The returned GP has `log_y` set to whether it
@@ -240,17 +503,13 @@ def make_default_single_obj_gp(
     if y_transform is None:
         y_transform = Standardize(m=1)
 
-    numerics: list[int] = []
-    categoricals: list[int] = []
-    for hp_name, transformer in encoder.transformers.items():
-        if isinstance(transformer, CategoricalToIntegerTransformer):
-            categoricals.append(encoder.index_of[hp_name])
-        else:
-            numerics.append(encoder.index_of[hp_name])
+    categoricals = _categorical_columns(encoder)
+    numerics = [i for i in range(len(encoder.domains)) if i not in categoricals]
 
     log_cost = None
     if cost_estimator is not None and len(numerics) > 0:
         log_cost = LogCost(encoder, cost_estimator)
+    mean_log_cost = log_cost if power_law_mean else None
 
     # Purely categorical
     if len(numerics) == 0:
@@ -263,18 +522,35 @@ def make_default_single_obj_gp(
         gp.log_y = log_y
         return gp
 
+    numeric_kernel = numeric_kernel_of(kernel, encoder, has_cost=log_cost is not None)
+    if numeric_kernel != kernel:
+        logger.warning(
+            f"The {kernel!r} kernel needs a cost estimator and a space without"
+            f" categoricals, the GP uses the {numeric_kernel!r} kernel instead."
+        )
+
     # Purely vectorial
     if len(categoricals) == 0:
-        gp = SingleTaskGP(train_X=x, train_Y=y, outcome_transform=y_transform)
+        covar_module = _numeric_kernel(
+            numeric_kernel,
+            len(numerics),
+            log_cost=log_cost,
+            geometry=cost_geometry,
+        )
+        gp = SingleTaskGP(
+            train_X=x, train_Y=y, covar_module=covar_module, outcome_transform=y_transform
+        )
         return _with_power_law_mean(
-            gp, log_cost, log_y=log_y, slope=mean_slope, bias=mean_bias, min_cost=min_cost
+            gp,
+            mean_log_cost,
+            log_y=log_y,
+            slope=mean_slope,
+            bias=mean_bias,
+            min_cost=min_cost,
         )
 
     # Mixed
-    numeric_kernel = get_covar_module_with_dim_scaled_prior(
-        ard_num_dims=len(numerics),
-        active_dims=tuple(numerics),
-    )
+    numeric_covar = _numeric_kernel(numeric_kernel, len(numerics), tuple(numerics))
     cat_kernel = default_categorical_kernel(
         len(categoricals), active_dims=tuple(categoricals)
     )
@@ -290,16 +566,19 @@ def make_default_single_obj_gp(
     # to essentially be guess at random. This is a lot more stable but likely not as
     # good...
     # TODO: Figure out how to improve stability of this.
-    kernel = numeric_kernel + cat_kernel
-
     gp = SingleTaskGP(
         train_X=x,
         train_Y=y,
-        covar_module=kernel,
+        covar_module=numeric_covar + cat_kernel,
         outcome_transform=y_transform,
     )
     return _with_power_law_mean(
-        gp, log_cost, log_y=log_y, slope=mean_slope, bias=mean_bias, min_cost=min_cost
+        gp,
+        mean_log_cost,
+        log_y=log_y,
+        slope=mean_slope,
+        bias=mean_bias,
+        min_cost=min_cost,
     )
 
 
@@ -314,16 +593,30 @@ def make_single_obj_gp(
     mean_slope: float = -0.5,
     mean_bias: float = 5.0,
     log_y: bool = False,
+    kernel: KernelType = DEFAULT_KERNEL,
+    cost_geometry: CostGeometry | None = None,
 ) -> SingleTaskGP:
     """The GP of `BayesianOptimization` with the prior mean `prior_mean`, so that
     predictors can model the observations with the GP the optimizer acquired them with.
 
     `"power_law"` is `make_default_single_obj_gp()` with the power law in the cost,
-    `"zero"` a zero mean of the standardized outcomes instead, the cost and power law
-    arguments then being unused.
+    `"zero"` a zero mean of the standardized outcomes instead, the power law arguments
+    then being unused, and the `cost_estimator` too unless the kernel needs it.
+    `kernel` is the covariance of the numerical HPs, see `KernelType`, and
+    `cost_geometry` that of the `"cost_ml"` kernel, see `make_default_single_obj_gp()`.
     """
     if prior_mean == "zero":
-        gp = make_default_single_obj_gp(x=x, y=y, encoder=encoder, log_y=log_y)
+        gp = make_default_single_obj_gp(
+            x=x,
+            y=y,
+            encoder=encoder,
+            # Only for the kernel in the cost, not for the mean
+            cost_estimator=cost_estimator if kernel == "cost_ml" else None,
+            log_y=log_y,
+            kernel=kernel,
+            cost_geometry=cost_geometry,
+            power_law_mean=False,
+        )
         # Not the learned constant mean `SingleTaskGP` defaults to
         gp.mean_module = ZeroMean()
         return gp
@@ -336,6 +629,8 @@ def make_single_obj_gp(
         mean_slope=mean_slope,
         mean_bias=mean_bias,
         log_y=log_y,
+        kernel=kernel,
+        cost_geometry=cost_geometry,
     )
 
 
@@ -772,21 +1067,10 @@ def fit_and_acquire_from_gp(
                 "If providing costs, you must provide `cost_percentage_used`."
             )
 
-        # We simply ignore missing costs when training the cost GP.
-        missing_costs = torch.isnan(costs)
-        if missing_costs.any():
+        if torch.isnan(costs).any():
             raise ValueError(
-                "Must have at least some configurations reported with a cost"
-                " if using costs with a GP."
+                "Every configuration has to report a cost when using costs with a GP."
             )
-
-        if missing_costs.any():
-            not_missing_mask = ~missing_costs
-            x_train_cost = x_train[not_missing_mask]
-            y_train_cost = costs[not_missing_mask]
-        else:
-            x_train_cost = x_train
-            y_train_cost = costs
 
         if costs_on_log_scale:
             transform = ChainedOutcomeTransform(
@@ -797,14 +1081,9 @@ def fit_and_acquire_from_gp(
             transform = Standardize(m=1)
 
         cost_gp = make_default_single_obj_gp(
-            x_train_cost,
-            y_train_cost,
-            encoder=encoder,
-            y_transform=transform,
+            x_train, costs, encoder=encoder, y_transform=transform
         )
-        fit_gpytorch_mll(
-            ExactMarginalLogLikelihood(likelihood=cost_gp.likelihood, model=cost_gp)
-        )
+        fit_gp(cost_gp)
         acquisition = cost_cooled_acq(
             acq_fn=acquisition,
             model=cost_gp,

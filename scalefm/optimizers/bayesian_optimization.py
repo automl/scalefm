@@ -8,7 +8,6 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
-import matplotlib.pyplot as plt
 import torch
 from botorch.acquisition import LinearMCObjective
 from botorch.acquisition.logei import qLogNoisyExpectedImprovement
@@ -16,12 +15,17 @@ from botorch.utils.sampling import draw_sobol_samples
 
 from scalefm.exceptions import BudgetExhaustedError, ConstraintViolationError
 from scalefm.optimizers.models.gp import (
+    DEFAULT_KERNEL,
+    KERNELS,
     LogCost,
+    cost_geometry,
     encode_constraints_func,
     encode_trials_for_gp,
     fit_and_acquire_from_gp,
+    fit_gp,
     make_default_single_obj_gp,
     make_single_obj_gp,
+    numeric_kernel_of,
 )
 from scalefm.optimizers.optimizer import (
     ImportedConfig,
@@ -38,18 +42,26 @@ from scalefm.space.scalefm_spaces.scalefm_space import (
 if TYPE_CHECKING:
     from botorch.models import SingleTaskGP
 
+    from scalefm.optimizers.models.gp import CostGeometry, KernelType
     from scalefm.space import ConfigEncoder, SearchSpace
     from scalefm.state import BudgetInfo, Trial
     from scalefm.state.pipeline_eval import UserResultDict
     from scalefm.utils.cost_estimator import CostEstimator
 
 logger = logging.getLogger(__name__)
-logging.getLogger("matplotlib").setLevel(logging.ERROR)  # Suppress matplotlib debug logs
 
 INITIAL_DESIGN_OVERSAMPLING_FACTOR = 40
 
+#: The oversampling factors `_random_configs` tries in turn, until enough of the
+#: uniformly sampled configs satisfy the constraints.
+RANDOM_CONFIG_OVERSAMPLING_FACTORS = (40, 400, 4000)
+
 #: The fraction of the cost caps the acquisition is optimized below.
 ACQUISITION_COST_MARGIN = 1e-3
+
+#: The ScAn acquisitions: they sample the optima at `target_cost`, weigh the information
+#: gain by the normalized log cost and extrapolate with the GP posterior.
+SCAN_ACQUISITIONS = ("IT-SCAN-JES", "IT-SCAN-MES")
 
 
 @dataclass
@@ -90,12 +102,41 @@ class BayesianOptimization(ScalingOptimizer):
 
     constraints_func: Callable[[Mapping[str, Any]], float] | None = None
 
-    acquisition_func_type: Literal["EI", "IT-JES", "IT-MES", "IT-SCAN-JES"] = "EI"
+    acquisition_func_type: Literal[
+        "EI", "IT-JES", "IT-MES", "IT-SCAN-JES", "IT-SCAN-MES"
+    ] = "EI"
+    """`"IT-SCAN-JES"` and `"IT-SCAN-MES"` are JES and MES (GIBBON) with the optima,
+    respectively the minimum values, sampled at `target_cost` and the cost weighting
+    of `cost_weighted`, see `SCAN_ACQUISITIONS`. Both JES (`"IT-JES"`,
+    `"IT-SCAN-JES"`) use `MinimizingJointEntropySearch`, botorch's JES with the signs
+    of minimization fixed."""
     cost_estimator: CostEstimator | None = None
     target_cost: float | None = None
-    """The cost the `"IT-SCAN-JES"` acquisition samples the optima around, used by
-    it only. It may lie beyond `max_cost_per_config`, the max cost per config, to
-    extrapolate to."""
+    """The cost the ScAn acquisitions (`"IT-SCAN-JES"`, `"IT-SCAN-MES"`) sample the
+    optima around, used by them only. It may lie beyond `max_cost_per_config`, the max
+    cost per config, to extrapolate to."""
+
+    cost_weighted: bool = True
+    """Whether the ScAn acquisitions (`"IT-SCAN-JES"`, `"IT-SCAN-MES"`) divide their
+    information gain by the normalized log cost of a config, `IG / c_norm`, which
+    favors cheap configs. Without it the acquisition is the information gain alone, the
+    cost then only capping the configs through the `budget_schedule` and
+    `max_cost_per_config`. Only the ScAn acquisitions weigh by the cost like this, so
+    turning it off needs one of them."""
+
+    global_optima: bool = False
+    """Whether the ScAn acquisitions (`"IT-SCAN-JES"`, `"IT-SCAN-MES"`) sample the
+    optima, respectively the minimum values, over the whole space instead of near
+    `target_cost`, an ablation of the target. The candidates are the same feasible
+    Sobol pool, without the cost window; the cost weighting and the acquisition
+    optimization are unchanged. It needs one of the ScAn acquisitions."""
+
+    cost_offset: float = 1.0
+    """The decades added to the `log10` cost above the cheapest config of the space in
+    the cost weighting of the ScAn acquisitions, `c_norm`: the cheapest config weighs at
+    most `1 + span / cost_offset` times as much as one at the max cost, with `span` the
+    decades between them. Smaller favors cheap configs more; it must be positive, as
+    the weighting has a pole at the cheapest config at 0."""
 
     log_y: bool = True
     """Whether the GP with the power law prior mean in the cost models the log of the
@@ -107,6 +148,13 @@ class BayesianOptimization(ScalingOptimizer):
     constant mean of `SingleTaskGP`. `"zero"` ablates it with a zero mean of the
     standardized outcomes, the `cost_estimator` still serving the budget schedule and
     the max cost per config."""
+
+    kernel: KernelType = DEFAULT_KERNEL
+    """The kernel of the numerical HPs of the GP, see `KernelType`. `"cost_ml"` is the
+    `CostKernel` in the log cost and the iso-cost coordinates, which needs a
+    `cost_estimator`, with either prior mean, and a space without categoricals; without
+    either, the GP uses `"matern_linear"`. `"matern_linear"` is an ARD Matern-5/2
+    kernel plus a linear one."""
 
     budget_schedule: Literal["none", "space_expansion", "left_budget_contraction"] = (
         "none"
@@ -127,6 +175,10 @@ class BayesianOptimization(ScalingOptimizer):
     the schedule samples, or no feasible config fits in it, sampling raises
     `BudgetExhaustedError` and the worker stops.
     """
+
+    epsilon: float = 0.2
+    """The probability that a config after the initial design is sampled uniformly at
+    random, under the same constraints, instead of from the GP. `0` turns it off."""
 
     def get_constraint_func(
         self, max_cost: float | None = None, *, margin: float = 0.0
@@ -247,7 +299,9 @@ class BayesianOptimization(ScalingOptimizer):
         other acquisitions fit a power law, as other scaling optimizers do.
         """
         return (
-            "gp_posterior" if self.acquisition_func_type == "IT-SCAN-JES" else "power_law"
+            "gp_posterior"
+            if self.acquisition_func_type in SCAN_ACQUISITIONS
+            else "power_law"
         )
 
     def _cost_estimator_with_constants(self) -> Callable[..., float] | None:
@@ -265,6 +319,32 @@ class BayesianOptimization(ScalingOptimizer):
                 f"Unknown budget_schedule {self.budget_schedule!r}, choose one of"
                 f" {list(schedules)}."
             )
+        if self.kernel not in KERNELS:
+            raise ValueError(
+                f"Unknown kernel {self.kernel!r}, choose one of {list(KERNELS)}."
+            )
+        if not 0.0 <= self.epsilon <= 1.0:
+            raise ValueError(
+                f"`epsilon` is a probability and must lie in [0, 1], got {self.epsilon}."
+            )
+        if not self.cost_offset > 0.0:
+            raise ValueError(
+                f"`cost_offset` must be positive, got {self.cost_offset}: the cost"
+                " weighting has a pole at the cheapest config at 0."
+            )
+        if not self.cost_weighted and self.acquisition_func_type not in SCAN_ACQUISITIONS:
+            # Other acquisitions have no such cost weighting, it would be ignored
+            raise ValueError(
+                "`cost_weighted=False` turns off the cost weighting of the ScAn"
+                f" acquisitions {list(SCAN_ACQUISITIONS)}, not of"
+                f" {self.acquisition_func_type!r}."
+            )
+        if self.global_optima and self.acquisition_func_type not in SCAN_ACQUISITIONS:
+            # Only the ScAn acquisitions sample the optima at a target cost
+            raise ValueError(
+                "`global_optima=True` drops the target cost of the ScAn acquisitions"
+                f" {list(SCAN_ACQUISITIONS)}, not of {self.acquisition_func_type!r}."
+            )
         if isinstance(self.space, PipelineSpace):
             converted_space = convert_scalefm_to_classic_search_space(self.space)
             if converted_space is not None:
@@ -277,6 +357,20 @@ class BayesianOptimization(ScalingOptimizer):
                 )
         self.design_samples: list[dict[str, Any]] | None = None
         self._space_log_costs: tuple[float, float] | None = None
+        self._cost_geometry: CostGeometry | None = None
+
+    def _kernel_cost_geometry(
+        self, encoder: ConfigEncoder, cost_estimator: Callable[..., float] | None
+    ) -> CostGeometry | None:
+        """The cost geometry of the space for the `"cost_ml"` kernel, computed once, as
+        it is the same every round, see `cost_geometry()`."""
+        has_cost = cost_estimator is not None
+        if numeric_kernel_of(self.kernel, encoder, has_cost=has_cost) != "cost_ml":
+            return None
+        assert cost_estimator is not None
+        if self._cost_geometry is None:
+            self._cost_geometry = cost_geometry(LogCost(encoder, cost_estimator))
+        return self._cost_geometry
 
     def _space_log_cost_range(
         self, bounds: torch.Tensor, log_cost: LogCost
@@ -299,117 +393,6 @@ class BayesianOptimization(ScalingOptimizer):
         n: int | None = None,
     ) -> SampledConfig | list[SampledConfig]:
         return self.sample_candidates(trials, budget_info, n=n)
-
-    def _plot_extrapolation_landscape(
-        self,
-        gp: SingleTaskGP,
-        best_input_tensor: torch.Tensor,
-        bounds: torch.Tensor,
-    ) -> plt.Figure | None:
-        """Generate extrapolation landscape visualization.
-
-        Args:
-            gp: The trained Gaussian Process model.
-            best_input_tensor: The optimal input tensor found via BO.
-            bounds: The parameter bounds tensor.
-
-        Returns:
-            matplotlib Figure object or None if visualization fails.
-        """
-        try:
-            # Select dimensions to plot
-            if (
-                hasattr(self.encoder, "numeric_dims")
-                and len(self.encoder.numeric_dims) >= 2
-            ):
-                dim_x, dim_y = self.encoder.numeric_dims[0], self.encoder.numeric_dims[1]
-            else:
-                dim_x, dim_y = 0, 1
-
-            # A. Prepare training data
-            x_cpu = gp.train_inputs[0].detach().cpu()
-            y_cpu = gp.train_targets.detach().cpu()
-
-            # B. Generate meshgrid
-            n_grid = 50
-            bounds_cpu = bounds.detach().cpu()
-
-            x_vals = torch.linspace(bounds_cpu[0, dim_x], bounds_cpu[1, dim_x], n_grid)
-            y_vals = torch.linspace(bounds_cpu[0, dim_y], bounds_cpu[1, dim_y], n_grid)
-            gx, gy = torch.meshgrid(x_vals, y_vals, indexing="xy")
-
-            # Flatten grid
-            grid_flat = torch.zeros(
-                (n_grid * n_grid, bounds_cpu.shape[1]),
-                dtype=best_input_tensor.dtype,
-                device=best_input_tensor.device,
-            )
-
-            grid_flat[:] = best_input_tensor.detach()
-            grid_flat[:, dim_x] = gx.flatten()
-            grid_flat[:, dim_y] = gy.flatten()
-
-            # Predict with NaN robustness
-            with torch.no_grad():
-                posterior_grid = gp.posterior(grid_flat)
-                mean_grid = posterior_grid.mean.view(n_grid, n_grid)
-
-                # ROBUST NaN HANDLING: Replace any NaN values in grid predictions
-                if torch.isnan(mean_grid).any():
-                    y_train = gp.train_targets
-                    fill_value = torch.nanmedian(y_train).item()
-                    nan_mask = torch.isnan(mean_grid)
-                    mean_grid[nan_mask] = fill_value
-                    logger.warning(
-                        "NaN values detected in extrapolation grid "
-                        f"({nan_mask.sum().item()} values). "
-                        f"Replaced with training median ({fill_value:.6f})."
-                    )
-
-            # C. Plot
-            fig, ax = plt.subplots(figsize=(10, 7))
-
-            c = ax.contourf(
-                gx.cpu().numpy(),
-                gy.cpu().numpy(),
-                mean_grid.cpu().numpy(),
-                levels=25,
-                cmap="viridis_r",
-                alpha=0.8,
-            )
-            cbar = plt.colorbar(c)
-            cbar.set_label("Predicted Loss (Mean)", rotation=270, labelpad=15)
-
-            ax.scatter(
-                x_cpu[:, dim_x].numpy(),
-                x_cpu[:, dim_y].numpy(),
-                c=y_cpu.numpy(),
-                cmap="viridis_r",
-                edgecolors="k",
-                s=50,
-                label="Observed Data",
-            )
-
-            ax.scatter(
-                best_input_tensor[dim_x].detach().cpu().numpy(),
-                best_input_tensor[dim_y].detach().cpu().numpy(),
-                c="red",
-                marker="*",
-                s=200,
-                label="Extrapolated Optimum",
-            )
-
-            ax.set_xlabel(f"Dimension {dim_x}")
-            ax.set_ylabel(f"Dimension {dim_y}")
-            ax.set_title("GP Extrapolation Landscape")
-            ax.legend()
-
-            plt.tight_layout()
-            return fig
-
-        except Exception as e:  # noqa: BLE001
-            logger.error(f"Failed to generate extrapolation landscape: {e}")
-            return None
 
     def sample_candidates(
         self,
@@ -500,8 +483,6 @@ class BayesianOptimization(ScalingOptimizer):
             parameters = {**self.space.searchables, **self.space.fidelities}
         else:
             parameters = {**self.space.searchables}
-
-        list(parameters.keys())
 
         n_to_sample = 1 if n is None else n
 
@@ -594,6 +575,28 @@ class BayesianOptimization(ScalingOptimizer):
             if len(sampled_configs) >= n_to_sample:
                 return sampled_configs[0] if n is None else sampled_configs
 
+        # Each config after the initial design is random with probability `epsilon`,
+        # under the same constraints as the GP's
+        n_random = int(
+            (torch.rand(n_to_sample - len(sampled_configs)) < self.epsilon).sum()
+        )
+        if n_random:
+            logger.info(
+                f"Sampling {n_random} config(s) at random (epsilon={self.epsilon})."
+            )
+            random_configs = _random_configs(
+                parameters, self.encoder, n_random, constraints_func
+            )
+            for config in random_configs:
+                config.update(self.space.constants)
+                config.update(fidelity_upper)
+            sampled_configs.extend(
+                SampledConfig(id=config_id, config=config)
+                for config_id, config in zip(id_generator, random_configs, strict=False)
+            )
+            if len(sampled_configs) >= n_to_sample:
+                return sampled_configs[0] if n is None else sampled_configs
+
         # Otherwise, we encode trials and setup to fit and acquire from a GP
         data, encoder = encode_trials_for_gp(
             trials,
@@ -624,20 +627,30 @@ class BayesianOptimization(ScalingOptimizer):
 
         n_to_acquire = n_to_sample - len(sampled_configs)
 
+        geometry = self._kernel_cost_geometry(encoder, cost_estimator)
         if self.prior_mean == "zero":
             gp = make_single_obj_gp(
                 x=data.x,
                 y=data.y,
                 encoder=encoder,
                 prior_mean="zero",
+                # Unused unless the kernel needs the cost
+                cost_estimator=cost_estimator,
                 log_y=self.log_y,
+                kernel=self.kernel,
+                cost_geometry=geometry,
             )
         elif cost_estimator is None:
             logger.warning(
                 "No cost estimator, the GP falls back to a constant prior mean"
                 " instead of the power law in the cost."
             )
-            gp = make_default_single_obj_gp(x=data.x, y=data.y, encoder=encoder)
+            gp = make_default_single_obj_gp(
+                x=data.x,
+                y=data.y,
+                encoder=encoder,
+                kernel=self.kernel,
+            )
         else:
             # Fit a power law to determine GP mean prior
             from scalefm.utils.power_law import fit_power_law_mean_params
@@ -678,11 +691,10 @@ class BayesianOptimization(ScalingOptimizer):
                 mean_slope=mean_params.slope,
                 mean_bias=mean_params.intercept,
                 log_y=self.log_y,
+                kernel=self.kernel,
+                cost_geometry=geometry,
             )
-        from botorch.fit import fit_gpytorch_mll
-        from gpytorch import ExactMarginalLogLikelihood
-
-        fit_gpytorch_mll(ExactMarginalLogLikelihood(likelihood=gp.likelihood, model=gp))
+        fit_gp(gp)
 
         if self.acquisition_func_type == "EI":
             acquisition = qLogNoisyExpectedImprovement(
@@ -696,8 +708,11 @@ class BayesianOptimization(ScalingOptimizer):
                 prune_baseline=True,
             )
         elif self.acquisition_func_type == "IT-JES":
-            from botorch.acquisition.joint_entropy_search import qJointEntropySearch
             from botorch.acquisition.utils import get_optimal_samples
+
+            from scalefm.optimizers.acquisition.information_theoretic import (
+                MinimizingJointEntropySearch,
+            )
 
             lower = [domain.lower for domain in encoder.domains]
             upper = [domain.upper for domain in encoder.domains]
@@ -731,7 +746,8 @@ class BayesianOptimization(ScalingOptimizer):
                     "NaN/Inf detected in optimal_samples from get_optimal_samples. "
                 )
 
-            acquisition = qJointEntropySearch(
+            # botorch's `qJointEntropySearch(maximize=False)` gets the signs wrong
+            acquisition = MinimizingJointEntropySearch(
                 model=gp,
                 optimal_inputs=optimal_inputs,
                 optimal_outputs=optimal_outputs,
@@ -739,7 +755,6 @@ class BayesianOptimization(ScalingOptimizer):
                 estimation_type="MC",
                 num_samples=128,
                 X_pending=None,
-                maximize=False,
             )
         elif self.acquisition_func_type == "IT-MES":
             from botorch.acquisition.max_value_entropy_search import (
@@ -764,9 +779,10 @@ class BayesianOptimization(ScalingOptimizer):
                 candidate_set=candidate_set,
                 maximize=False,
             )
-        elif self.acquisition_func_type == "IT-SCAN-JES":
+        elif self.acquisition_func_type in SCAN_ACQUISITIONS:
             from scalefm.optimizers.acquisition.information_theoretic import (
                 CostWeightedModifiedJES,
+                CostWeightedModifiedMES,
             )
 
             lower = [domain.lower for domain in encoder.domains]
@@ -778,8 +794,8 @@ class BayesianOptimization(ScalingOptimizer):
             target_cost = self.target_cost
             if target_cost is None:
                 raise ValueError(
-                    "The 'IT-SCAN-JES' acquisition needs `target_cost`, the cost"
-                    " it samples the optima around."
+                    f"The {self.acquisition_func_type!r} acquisition needs"
+                    " `target_cost`, the cost it samples the optima around."
                 )
             assert cost_estimator is not None
             log_cost = LogCost(encoder, cost_estimator)
@@ -797,22 +813,16 @@ class BayesianOptimization(ScalingOptimizer):
                     encoder=encoder,
                 )
             candidate_set = _candidates_near_target(
-                bounds, log_cost, target_cost, user_constraints_func
+                bounds,
+                log_cost,
+                target_cost,
+                user_constraints_func,
+                window=not self.global_optima,
             )
-
-            # Sample S posterior paths over the C_target-filtered candidate set
-            # and take the argmin of each path to get fantasy optima at C_target.
-            optimal_inputs, optimal_outputs = _sample_optima(
-                gp, candidate_set, num_optima=4
-            )
-
-            if torch.isnan(optimal_inputs).any() or torch.isnan(optimal_outputs).any():
-                raise ValueError("NaN in modified-JES optimal samples")
 
             # Fixed bounds for the normalized cost term, so it doesn't move with
             # the costs observed so far. The low end is the cheapest config of the
-            # space, under it `c_norm` is clamped at its epsilon and every config
-            # would be equally (and very) cheap.
+            # space, `c_norm` counts the decades above it plus `cost_offset`.
             space_min_log, space_max_log = self._space_log_cost_range(bounds, log_cost)
             c_max_log = (
                 math.log10(max_cost_bound)
@@ -821,14 +831,41 @@ class BayesianOptimization(ScalingOptimizer):
                 if self.max_cost_per_config is not None
                 else space_max_log
             )
-            acquisition = CostWeightedModifiedJES(
-                model=gp,
-                optimal_inputs=optimal_inputs,
-                optimal_outputs=optimal_outputs,
-                log_cost=log_cost,
-                c_min_log=space_min_log,
-                c_max_log=c_max_log,
-            )
+            # Without a cost the acquisition is the information gain alone
+            weighting_log_cost = log_cost if self.cost_weighted else None
+            if self.acquisition_func_type == "IT-SCAN-JES":
+                # Sample S posterior paths over the C_target-filtered candidate set
+                # and take the argmin of each path to get the optima at C_target.
+                optimal_inputs, optimal_outputs = _sample_optima(
+                    gp, candidate_set, num_optima=4
+                )
+
+                if (
+                    torch.isnan(optimal_inputs).any()
+                    or torch.isnan(optimal_outputs).any()
+                ):
+                    raise ValueError("NaN in modified-JES optimal samples")
+
+                acquisition = CostWeightedModifiedJES(
+                    model=gp,
+                    optimal_inputs=optimal_inputs,
+                    optimal_outputs=optimal_outputs,
+                    log_cost=weighting_log_cost,
+                    c_min_log=space_min_log,
+                    c_max_log=c_max_log,
+                    cost_offset=self.cost_offset,
+                )
+            else:
+                # The minimum values are sampled over the C_target-filtered
+                # candidate set, so they are the minimum at C_target
+                acquisition = CostWeightedModifiedMES(
+                    model=gp,
+                    candidate_set=candidate_set,
+                    log_cost=weighting_log_cost,
+                    c_min_log=space_min_log,
+                    c_max_log=c_max_log,
+                    cost_offset=self.cost_offset,
+                )
         else:
             raise NotImplementedError(
                 "Acquisition function not supported for single objective optimization."
@@ -856,7 +893,7 @@ class BayesianOptimization(ScalingOptimizer):
             costs=data.cost
             if (
                 self.cost_aware is not False
-                and self.acquisition_func_type != "IT-SCAN-JES"
+                and self.acquisition_func_type not in SCAN_ACQUISITIONS
             )
             else None,
             cost_percentage_used=cost_percent,
@@ -879,14 +916,8 @@ class BayesianOptimization(ScalingOptimizer):
                     f"{len(infeasible)} acquired config(s) violate the constraints,"
                     " replacing them with random feasible configs."
                 )
-                replacements = make_initial_design(
-                    parameters=parameters,
-                    encoder=encoder,
-                    sampler="uniform",
-                    sample_size=len(infeasible),
-                    sample_prior_first=False,
-                    constraints_func=constraints_func,
-                    oversampling_factor=INITIAL_DESIGN_OVERSAMPLING_FACTOR,
+                replacements = _random_configs(
+                    parameters, encoder, len(infeasible), constraints_func
                 )
                 for i, replacement in zip(infeasible, replacements, strict=True):
                     configs[i] = replacement
@@ -924,6 +955,38 @@ class BayesianOptimization(ScalingOptimizer):
         ]
 
 
+def _random_configs(
+    parameters: Mapping[str, Any],
+    encoder: ConfigEncoder,
+    n: int,
+    constraints_func: Callable[[Mapping[str, Any]], float] | None,
+) -> list[dict[str, Any]]:
+    """`n` configs sampled uniformly at random that satisfy the constraints, as in the
+    initial design.
+
+    The constraints, e.g. the cost cap of a budget schedule late in a run, may leave
+    only a small part of the space feasible. So more configs are drawn until `n` satisfy
+    them, `n` times each of `RANDOM_CONFIG_OVERSAMPLING_FACTORS` in turn, before this
+    raises the `ConstraintViolationError` of the last try.
+    """
+    error: ConstraintViolationError | None = None
+    for factor in RANDOM_CONFIG_OVERSAMPLING_FACTORS:
+        try:
+            return make_initial_design(
+                parameters=parameters,
+                encoder=encoder,
+                sampler="uniform",
+                sample_size=n,
+                sample_prior_first=False,
+                constraints_func=constraints_func,
+                oversampling_factor=factor,
+            )
+        except ConstraintViolationError as e:
+            error = e
+    assert error is not None
+    raise error
+
+
 def _feasible_candidates(
     candidates: torch.Tensor,
     encoded_constraints_func: Callable[[torch.Tensor], torch.Tensor] | None,
@@ -958,9 +1021,13 @@ def _candidates_near_target(
     n: int = 2048,
     max_draws: int = 8,
     min_count: int = 64,
+    window: bool = True,
 ) -> torch.Tensor:
     """The (encoded) Sobol candidates of the space that cost within 1.5x of the target
     cost, to sample the optima at the target over.
+
+    With `window=False` it is the first feasible batch of `n`, whatever its cost: the
+    optima are then the global ones (`BayesianOptimization.global_optima`).
 
     The configs near the target can be a small part of the space, so up to `max_draws`
     batches of `n` are drawn until `min_count` lie within 1.5x. With too few even then,
@@ -972,6 +1039,8 @@ def _candidates_near_target(
         batch = draw_sobol_samples(bounds=bounds, n=n, q=1).squeeze(1)
         batch = _feasible_candidates(batch.to(torch.float64), encoded_constraints_func)
         pool = torch.cat([pool, batch])
+        if not window:
+            return pool
         distance = (log_cost.evaluate(pool) - log10_target).abs()
         if (distance < math.log10(1.5)).sum() >= min_count:
             break
@@ -1004,11 +1073,11 @@ def _sample_optima(
     Returns:
         The optimal inputs `(num_optima, d)` and outputs `(num_optima, 1)`.
     """
-    posterior_at_candidates = gp.posterior(candidate_set.unsqueeze(-2))
-    # samples: (num_optima, N, 1, 1) → (num_optima, N)
-    samples = (
-        posterior_at_candidates.rsample(torch.Size([num_optima])).squeeze(-1).squeeze(-1)
-    )
+    # The joint posterior over all candidates, so that each sample is one correlated
+    # path, a Thompson sample, not independent noise per candidate
+    posterior_at_candidates = gp.posterior(candidate_set)
+    # samples: (num_optima, N, 1) → (num_optima, N)
+    samples = posterior_at_candidates.rsample(torch.Size([num_optima])).squeeze(-1)
     best_idxs = samples.argmin(dim=-1)  # (num_optima,)
     optimal_inputs = candidate_set[best_idxs]  # (S, D)
     optimal_outputs = samples[torch.arange(num_optima), best_idxs].unsqueeze(-1)  # (S, 1)

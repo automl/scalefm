@@ -20,6 +20,7 @@ from scalefm.optimizers import (
     load_optimizer,
 )
 from scalefm.optimizers.algorithms import PredefinedOptimizers
+from scalefm.optimizers.models.gp import DEFAULT_KERNEL, KERNELS
 from scalefm.runtime import _launch_runtime, _save_results
 from scalefm.space.parsing import convert_to_space
 from scalefm.space.scalefm_spaces.parameters import Operation, PipelineSpace
@@ -42,7 +43,7 @@ if TYPE_CHECKING:
     from ConfigSpace import ConfigurationSpace
 
     from scalefm.optimizers.algorithms import CustomOptimizer
-    from scalefm.plot.scaling_plots import Estimators
+    from scalefm.plot.scaling_plots import Estimators, GPSettings
     from scalefm.prediction import Prediction, PredictorTypes, Target
     from scalefm.space import SearchSpace
     from scalefm.state.pipeline_eval import EvaluatePipelineReturn, UserResultDict
@@ -781,7 +782,7 @@ def analyze(root_directory: str | Path) -> None:
     logger.info(f"The summary has been refreshed at: {summary.summary_dir}.")
 
 
-def predict(
+def predict(  # noqa: PLR0913
     root_directory: str | Path,
     target_costs: float | Sequence[float] | None = None,
     *,
@@ -793,6 +794,7 @@ def predict(
     seed: int = 0,
     cache_dir: str | Path | None = None,
     rounded_fit: bool = False,
+    data_parameter_name: str | None = None,
 ) -> list[Prediction]:
     """Extrapolate the evaluated trials of a run to larger compute budgets.
 
@@ -835,6 +837,11 @@ def predict(
         rounded_fit: Draw the power-law fits in the parameter plots rounded to the
             search space, as steps, instead of as straight lines. The predictions
             are rounded either way.
+        data_parameter_name: The parameter that sets the amount of training data,
+            the one the run's optimizer names by default. With it `"gp_posterior"`
+            draws its candidates on the target cost, without it over the whole space,
+            where few of them cost about the target. Give it for a ScAn run, whose
+            optimizer names none.
 
     Returns:
         One [`Prediction`][scalefm.prediction.Prediction] per target budget, with its
@@ -842,8 +849,9 @@ def predict(
             there. What is not predicted, by the predictor or because of `targets`,
             is `None`.
     """
-    from scalefm.plot.scaling_plots import Estimators
+    from scalefm.plot.scaling_plots import Estimators, GPSettings
     from scalefm.prediction import (
+        PredictorTypes,
         fit_and_predict,
         get_predictor_type,
         rows_from_trials,
@@ -866,11 +874,23 @@ def predict(
         predictor = optimizer_info.get("derived", {}).get("predictor", "power_law")
 
     predictor_type = get_predictor_type(predictor)
-    # The GP posterior models the trials with the prior mean of the GP that acquired
-    # them, the power law in the cost unless the optimizer recorded another
+    # The GP posterior models the trials with the prior mean and kernel of the GP that
+    # acquired them, the defaults of `BayesianOptimization` unless the optimizer
+    # recorded others it still has
     prior_mean = optimizer_info.get("info", {}).get("prior_mean", "power_law")
     if prior_mean not in ("power_law", "zero"):
         prior_mean = "power_law"
+    kernel = optimizer_info.get("info", {}).get("kernel", DEFAULT_KERNEL)
+    if kernel not in KERNELS:
+        kernel = DEFAULT_KERNEL
+    if data_parameter_name is None:
+        data_parameter_name = optimizer_info.get("info", {}).get("data_parameter_name")
+    if predictor_type == PredictorTypes.GP_POSTERIOR and data_parameter_name is None:
+        logger.info(
+            "Without `data_parameter_name`, gp_posterior draws its candidates over the"
+            " whole space, where few cost about the target: name the parameter that"
+            " sets the amount of data to draw them on the target cost."
+        )
 
     trials = list(state.lock_and_read_trials().values())
     rows, curves, configs = rows_from_trials(trials)
@@ -904,6 +924,8 @@ def predict(
         seed=seed,
         cache_dir=None if cache_dir is None else Path(cache_dir),
         prior_mean=prior_mean,
+        kernel=kernel,
+        data_parameter_name=data_parameter_name,
     )
     _save_predictions(
         root_directory,
@@ -914,6 +936,12 @@ def predict(
         Estimators(params=params_estimator, cost=cost_estimator),
         rounded_fit=rounded_fit,
         max_cost_per_config=optimizer_info.get("derived", {}).get("max_cost_per_config"),
+        gp_settings=GPSettings(
+            seed=seed,
+            prior_mean=prior_mean,
+            kernel=kernel,
+            data_parameter_name=data_parameter_name,
+        ),
     )
     return predictions
 
@@ -993,11 +1021,12 @@ def _save_predictions(
     *,
     rounded_fit: bool = False,
     max_cost_per_config: float | None = None,
+    gp_settings: GPSettings | None = None,
 ) -> None:
     """Save `target_costs` to `summary/targets.json`, and the scaling plots,
     predictions and convergence at them. The GP posterior plots need the cost
-    estimator of `estimators`, and their extrapolation region starts at
-    `max_cost_per_config`, if the run had one.
+    estimator of `estimators`, fit the GP posterior as `gp_settings` say, and their
+    extrapolation region starts at `max_cost_per_config`, if the run had one.
     """
     from scalefm.optimizers.optimizer import Artifact, ArtifactType
     from scalefm.plot.scaling_plots import plot_convergence, plot_scaling
@@ -1012,8 +1041,11 @@ def _save_predictions(
             estimators,
             rounded_fit=rounded_fit,
             max_cost_per_config=max_cost_per_config,
+            gp_settings=gp_settings,
         )
-        artifacts += plot_convergence(trials, predictor, target_costs, space, estimators)
+        artifacts += plot_convergence(
+            trials, predictor, target_costs, space, estimators, gp_settings
+        )
         SummaryWriter(root_directory=root_directory).write(artifacts)
     except Exception as e:  # noqa: BLE001
         logger.warning(f"Could not save the predictions: {e}")

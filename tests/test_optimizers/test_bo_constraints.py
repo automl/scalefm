@@ -5,6 +5,8 @@ import time
 import pytest
 import torch
 
+from scalefm.exceptions import ConstraintViolationError
+from scalefm.optimizers import bayesian_optimization as bo_module
 from scalefm.optimizers.algorithms import bayesian_optimization
 from scalefm.optimizers.models.gp import (
     INFEASIBLE_CONSTRAINT_VALUE,
@@ -88,6 +90,7 @@ def test_numeric_space_only_proposes_feasible_configs(n: int | None) -> None:
         num_restarts=4,
         n_initial_start_points=64,
         constraints_func=_constraint,
+        epsilon=0.0,
     )
     configs = _run(optimizer, steps=3, n=n)
     assert all(_constraint(c) >= 0 for c in configs)
@@ -113,9 +116,100 @@ def test_mixed_space_with_constraints_is_supported() -> None:
         num_restarts=4,
         n_initial_start_points=64,
         constraints_func=constraint,
+        epsilon=0.0,
     )
     configs = _run(optimizer, steps=3)
     assert all(constraint(c) >= 0 for c in configs)
+
+
+def _epsilon_optimizer(epsilon: float):
+    return bayesian_optimization(
+        _numeric_space(),
+        initial_design_size=4,
+        num_restarts=2,
+        n_initial_start_points=32,
+        constraints_func=_constraint,
+        epsilon=epsilon,
+    )
+
+
+@pytest.mark.parametrize("n", [None, 3])
+def test_epsilon_one_samples_feasible_configs_at_random_without_the_gp(
+    n: int | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_gp(*args, **kwargs):
+        raise AssertionError("The GP is fitted although every config is random")
+
+    monkeypatch.setattr(bo_module, "fit_and_acquire_from_gp", no_gp)
+    torch.manual_seed(0)
+    optimizer = _epsilon_optimizer(1.0)
+    trials: dict[str, Trial] = {}
+    for _ in range(6):
+        after_initial_design = len(trials) >= optimizer.n_initial_design
+        sampled = optimizer(trials, None, n=n)
+        sampled = [sampled] if isinstance(sampled, SampledConfig) else sampled
+        if after_initial_design:
+            assert len(sampled) == (n or 1)
+        for s in sampled:
+            assert _constraint(s.config) >= 0
+            # The constants are set as for the GP configs
+            assert s.config["dataset"] == "toy"
+            trials[s.id] = _trial(s, _objective(s.config))
+    assert len(trials) > optimizer.n_initial_design
+
+
+def test_epsilon_zero_acquires_every_config_after_the_initial_design_from_the_gp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[int] = []
+    fit_and_acquire = bo_module.fit_and_acquire_from_gp
+
+    def spy(*args, n_candidates_required, **kwargs):
+        calls.append(n_candidates_required)
+        return fit_and_acquire(
+            *args, n_candidates_required=n_candidates_required, **kwargs
+        )
+
+    monkeypatch.setattr(bo_module, "fit_and_acquire_from_gp", spy)
+    torch.manual_seed(0)
+    _run(_epsilon_optimizer(0.0), steps=6)
+    # 4 initial design configs, then 2 rounds of the GP
+    assert calls == [1, 1]
+
+
+def test_epsilon_finds_random_configs_in_a_small_feasible_region() -> None:
+    # 0.5% of the space is feasible: 40 draws per config, as for the initial design,
+    # mostly miss it
+    parameters = {"x": HPOFloat(0.0, 1.0), "y": HPOFloat(0.0, 1.0)}
+    encoder = ConfigEncoder.from_parameters(parameters)
+
+    def constraint(config: dict) -> float:
+        return 0.005 - config["x"]
+
+    def initial_design_config() -> None:
+        make_initial_design(
+            parameters=parameters,
+            encoder=encoder,
+            sampler="uniform",
+            sample_size=1,
+            sample_prior_first=False,
+            constraints_func=constraint,
+            oversampling_factor=bo_module.INITIAL_DESIGN_OVERSAMPLING_FACTOR,
+        )
+
+    torch.manual_seed(0)
+    with pytest.raises(ConstraintViolationError):  # noqa: PT012
+        for _ in range(20):
+            initial_design_config()
+    for _ in range(20):
+        (config,) = bo_module._random_configs(parameters, encoder, 1, constraint)
+        assert constraint(config) >= 0
+
+
+@pytest.mark.parametrize("epsilon", [-0.1, 1.5])
+def test_epsilon_must_be_a_probability(epsilon: float) -> None:
+    with pytest.raises(ValueError, match="epsilon"):
+        _epsilon_optimizer(epsilon)
 
 
 def test_budget_constraint_combines_cost_and_user_constraint_with_constants() -> None:

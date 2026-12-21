@@ -320,6 +320,45 @@ def test_predict_gp_posterior_from_a_run(tmp_path: Path) -> None:
     assert prediction.config["n_params"] == pytest.approx(prediction.n_params)
 
 
+def test_predict_draws_the_gp_fit_of_the_run_out_to_the_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scalefm.plot import scaling_plots
+
+    fits = {}
+    plot = scaling_plots.plot_loss_over_cost
+
+    def capture(runs, metric, cost, fit, *args, **kwargs):
+        fits[metric, cost] = fit
+        return plot(runs, metric, cost, fit, *args, **kwargs)
+
+    monkeypatch.setattr(scaling_plots, "plot_loss_over_cost", capture)
+    monkeypatch.setattr(scaling_plots, "NUM_GP_FIT_POINTS", 4)
+    root = tmp_path / "run"
+    _import_run(root, n=15, report_scale=True)
+    target = 1e17
+    (prediction,) = scalefm.predict(
+        root,
+        target,
+        predictor="gp_posterior",
+        params_estimator=lambda n_params: n_params,
+        cost_estimator=_flops,
+        data_parameter_name="n_data",
+    )
+    assert prediction.config is not None
+    assert 0.9 * target <= _flops(**prediction.config) <= target
+
+    fit = fits["loss", "cost"]
+    line, at_target = fit[~fit["target"]], fit[fit["target"]]
+    # The fit and its interval reach the target
+    assert line["cost"].max() == pytest.approx(target)
+    assert (line["loss_lower"] <= line["loss"]).all()
+    assert (line["loss"] <= line["loss_upper"]).all()
+    # The GP is fitted and searched as `predict()` does, on the target cost
+    assert at_target["loss"].item() == pytest.approx(prediction.loss)
+    assert at_target["n_params"].item() == pytest.approx(prediction.config["n_params"])
+
+
 def test_gp_posterior_checkpoint_only_loads_with_the_same_log_y(
     tmp_path: Path,
 ) -> None:
@@ -370,3 +409,174 @@ def test_gp_posterior_with_the_zero_prior_mean_of_the_optimizer(tmp_path: Path) 
     power_law_fit = gp.fit(**kwargs)
     assert isinstance(power_law_fit.gp.mean_module, PowerLawMean)
     assert gp._load_gp_fit(path, 12, prior_mean="zero", **load_kwargs) is None
+
+
+@pytest.mark.parametrize("kernel", ["matern_linear", "cost_ml"])
+@pytest.mark.parametrize("prior_mean", ["power_law", "zero"])
+def test_gp_posterior_with_the_kernels_survives_a_checkpoint(
+    tmp_path: Path, kernel: str, prior_mean: str
+) -> None:
+    import torch
+    from gpytorch.kernels import AdditiveKernel
+
+    from scalefm.optimizers.models.gp import CostKernel
+
+    rows = _synthetic(n=12)
+    kwargs = {
+        "space": SPACE,
+        "configs": _configs(rows),
+        "losses": [r[2] for r in rows],
+        "cost_estimator": _flops,
+        "cache_dir": tmp_path,
+        "seed": 1,
+        "prior_mean": prior_mean,
+    }
+    fit = gp.fit(**kwargs, kernel=kernel)
+    kernel_type = CostKernel if kernel == "cost_ml" else AdditiveKernel
+    assert isinstance(fit.gp.covar_module, kernel_type)
+
+    path = gp.gp_cache_path(tmp_path, 12)
+    load_kwargs = {"space": SPACE, "cost_estimator": _flops, "prior_mean": prior_mean}
+    # The checkpoint of one kernel never loads as the other
+    other = "matern_linear" if kernel == "cost_ml" else "cost_ml"
+    assert gp._load_gp_fit(path, 12, kernel=other, **load_kwargs) is None
+    reloaded = gp._load_gp_fit(path, 12, kernel=kernel, **load_kwargs)
+    assert reloaded is not None
+    assert isinstance(reloaded.gp.covar_module, kernel_type)
+
+    # The same posterior, with the cost geometry of the kernel rebuilt, not loaded
+    x = fit.encoder.encode(_configs(_synthetic(n=40, seed=1)))
+    with torch.no_grad():
+        mean = fit.gp.posterior(x).mean
+        reloaded_mean = reloaded.gp.posterior(x).mean
+    assert torch.isfinite(mean).all()
+    assert torch.allclose(mean, reloaded_mean)
+    if kernel == "cost_ml":
+        assert not any("c_dir" in k or "t_slope" in k for k in fit.gp.state_dict())
+        assert torch.equal(fit.gp.covar_module.c_dir, reloaded.gp.covar_module.c_dir)
+    target = 1e17
+    reloaded.seed = 1
+    assert reloaded.predict(target)[1] == pytest.approx(fit.predict(target)[1])
+
+
+def test_gp_posterior_fit_is_reproducible_per_seed() -> None:
+    import torch
+
+    rows = _synthetic(n=12)
+    kwargs = {
+        "space": SPACE,
+        "configs": _configs(rows),
+        "losses": [r[2] for r in rows],
+        "cost_estimator": _flops,
+    }
+    # The fit is seeded by the study seed, not by the global RNG, which is left as it
+    # was
+    torch.manual_seed(0)
+    first = gp.fit(**kwargs, seed=1)
+    after_first = torch.rand(1)
+    torch.manual_seed(123)
+    second = gp.fit(**kwargs, seed=1)
+    torch.manual_seed(0)
+    assert torch.equal(torch.rand(1), after_first)
+    assert first.predict(1e17)[1] == pytest.approx(second.predict(1e17)[1])
+
+
+def test_gp_posterior_predicts_the_interval_of_the_loss() -> None:
+    # Runs of up to 1e17 FLOPs
+    rows = [row for row in _synthetic(n=100) if row[3] <= 1e17]
+    assert len(rows) >= 10
+    fit = gp.fit(
+        space=SPACE,
+        configs=_configs(rows),
+        losses=[r[2] for r in rows],
+        cost_estimator=_flops,
+        seed=1,
+    )
+    fit.seed = 1
+    widths = []
+    for target in (1e16, 1e20):
+        loss, info = gp.predict_loss(fit, target)
+        assert info.predicted_loss_lower is not None
+        assert info.predicted_loss_upper is not None
+        assert 0 < info.predicted_loss_lower < loss < info.predicted_loss_upper
+        widths.append(info.predicted_loss_upper / info.predicted_loss_lower)
+    # Wider far beyond the observed costs
+    assert widths[1] > widths[0]
+
+    (prediction,) = fit_and_predict(
+        PredictorTypes.GP_POSTERIOR,
+        [1e20],
+        targets=[Target.LOSS],
+        rows=rows,
+        configs=_configs(rows),
+        space=SPACE,
+        cost_estimator=_flops,
+        seed=1,
+    )
+    assert prediction.loss_interval is not None
+    lower, upper = prediction.loss_interval
+    assert lower < prediction.loss < upper
+
+
+def test_solve_data_reaches_the_budget_from_below() -> None:
+    def cost(n_data: float) -> float:
+        return _flops(1e7, n_data)
+
+    solved = gp.solve_data(cost, 1e17, lower=1e8, upper=1e11)
+    assert solved.solved
+    assert 1e17 * (1 - 1e-4) <= cost(solved.value) <= 1e17
+
+    # Integer data is rounded down, so it stays under the budget
+    solved = gp.solve_data(cost, 1e17, lower=1e8, upper=1e11, integer=True)
+    assert solved.solved
+    assert isinstance(solved.value, int)
+    assert cost(solved.value) <= 1e17
+
+    # Out of reach in the data range: the bound nearest to the budget
+    too_small = gp.solve_data(cost, 1e20, lower=1e8, upper=1e11)
+    assert (too_small.value, too_small.solved) == (1e11, False)
+    too_large = gp.solve_data(cost, 1e14, lower=1e8, upper=1e11)
+    assert (too_large.value, too_large.solved) == (1e8, False)
+
+    # The integer lower bound isn't rounded below the range
+    at_lower = gp.solve_data(cost, 1e13, lower=1048576, upper=1e11, integer=True)
+    assert (at_lower.value, at_lower.solved) == (1048576, False)
+
+
+def test_gp_posterior_draws_its_candidates_on_the_target_cost(tmp_path: Path) -> None:
+    rows = _synthetic(n=20)
+    kwargs = {
+        "space": SPACE,
+        "configs": _configs(rows),
+        "losses": [r[2] for r in rows],
+        "cost_estimator": _flops,
+        "cache_dir": tmp_path,
+        "seed": 1,
+    }
+    target = 1e17
+    uniform = gp.fit(**kwargs)
+    _, _, uniform_info = uniform.predict(target)
+
+    band = gp.fit(**kwargs, data_parameter_name="n_data")
+    config, loss, info = band.predict(target)
+    # n_params <= target / (6 * 1e8) can reach the target in the n_data range
+    assert info.num_candidates_in_band > 10 * uniform_info.num_candidates_in_band
+    assert info.constrained
+    assert 0.9 * target <= _flops(**config) <= target
+
+    # Reproducible
+    assert band._predict_uncached(target, 0.1, 2048)[:2] == (config, loss)
+
+    # The same checkpoint serves both samplers, memoized apart
+    reloaded = gp.fit(**kwargs, data_parameter_name="n_data")
+    assert reloaded.data_parameter_name == "n_data"
+    assert reloaded.predict(target)[:2] == (config, loss)
+    reloaded_uniform = gp.fit(**kwargs)
+    assert reloaded_uniform.predict(target)[:2] == uniform.predict(target)[:2]
+    assert set(reloaded_uniform._load_pred_memo()) == {
+        (target, 0.1, 2048, 1),
+        (target, 0.1, 2048, 1, gp.FLOP_BAND_SAMPLER, "n_data"),
+    }
+
+    with pytest.raises(ValueError, match="data_parameter_name"):
+        gp.fit(**kwargs, data_parameter_name="nope").predict(2 * target)

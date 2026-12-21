@@ -93,8 +93,14 @@ def test_scaling_plots_are_written(tmp_path: Path) -> None:
     expected = [10 * largest, 100 * largest]
     assert list(predictions["target_cost"]) == pytest.approx(expected)
     assert {"loss", "n_params", "n_data", "width", "lr"} <= set(predictions)
+    # The 95% interval of the power law
+    assert (predictions["loss_lower"] <= predictions["loss"]).all()
+    assert (predictions["loss"] <= predictions["loss_upper"]).all()
     accuracy = pd.read_csv(summary / "downstream/task_acc/predictions_over_cost.csv")
     assert (accuracy["task_acc"] > 0.5).all()
+    # Flipped back like the accuracy itself, the bounds stay in order
+    assert (accuracy["task_acc_lower"] <= accuracy["task_acc"]).all()
+    assert (accuracy["task_acc"] <= accuracy["task_acc_upper"]).all()
 
 
 def _events(log_dir: Path) -> EventAccumulator:
@@ -219,3 +225,33 @@ def test_rounded_fit_draws_the_rounded_config() -> None:
         line = figure.axes[0].lines[0]
         assert list(line.get_ydata()) == ys
         assert line.get_label() == label
+
+
+def test_loss_plot_draws_the_interval_of_the_fit() -> None:
+    from matplotlib.collections import LineCollection, PolyCollection
+
+    runs = pd.DataFrame(
+        {"cost": [1.0, 10.0], "loss": [2.0, 1.0], "on_frontier": True, "in_fit": True}
+    )
+    fit = pd.DataFrame(
+        {
+            "cost": [1.0, 10.0, 100.0],
+            "loss": [2.0, 1.0, 0.5],
+            "loss_lower": [1.9, 0.9, 0.3],
+            "loss_upper": [2.1, 1.1, 0.8],
+            "target": [False, False, True],
+        }
+    )
+    ax = scaling_plots.plot_loss_over_cost(runs, "loss", "cost", fit, "fit").axes[0]
+    (band,) = [c for c in ax.collections if c.get_label() == "95% interval"]
+    assert isinstance(band, PolyCollection)
+    # The band spans the curve, the bar the prediction at the target
+    assert band.get_paths()[0].vertices[:, 1].min() == pytest.approx(0.9)
+    bars = [c for c in ax.collections if isinstance(c, LineCollection)]
+    assert [list(seg[:, 1]) for seg in bars[0].get_segments()] == [[0.3, 0.8]]
+
+    # Without the bounds there is no interval
+    no_interval = fit.drop(columns=["loss_lower", "loss_upper"])
+    ax = scaling_plots.plot_loss_over_cost(runs, "loss", "cost", no_interval, "fit")
+    labels = [c.get_label() for c in ax.axes[0].collections]
+    assert "95% interval" not in labels

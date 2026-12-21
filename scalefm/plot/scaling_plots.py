@@ -10,9 +10,9 @@ import logging
 import shutil
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pandas as pd
@@ -27,7 +27,7 @@ from scalefm.utils.pareto import pareto_efficient
 if TYPE_CHECKING:
     from matplotlib.axes import Axes
 
-    from scalefm.prediction import Target
+    from scalefm.prediction import Prediction, Target
     from scalefm.space import SearchSpace
     from scalefm.state.trial import Trial
 
@@ -40,6 +40,8 @@ SECONDARY_INK = "#52514E"
 AXIS_COLOR = "#C3C2B7"
 GRID_COLOR = "#E6E5DF"
 EXTRAPOLATION_COLOR = "#F3F2EE"
+BAND_ALPHA = 0.14
+"""Opacity of the interval of a fit, drawn in the ink of its line."""
 TARGET_COLORS = ["#86B6EF", "#6DA7EC", "#5598E7", "#3987E5", "#2A78D6", "#256ABF"]
 COLUMNS = ["trial_id", "cost", "loss", "on_frontier"]
 DEFAULT_TARGETS = [10, 100]
@@ -48,7 +50,7 @@ TENSORBOARD_LOCK_TIMEOUT = 5.0
 the next update."""
 NUM_FIT_POINTS = 60
 """Costs the fit is drawn at, between the cheapest run and the largest target."""
-NUM_GP_FIT_POINTS = 15
+NUM_GP_FIT_POINTS = 20
 """The same for the GP posterior, which takes a search over configs per cost."""
 
 
@@ -58,6 +60,25 @@ class Estimators:
 
     params: Callable[..., float] | None = None
     cost: Callable[..., float] | None = None
+
+
+@dataclass
+class GPSettings:
+    """How `scalefm.predict()` fits the GP posterior of a run, so that the plots fit
+    the same: the seed of its candidates, the prior mean and kernel the run's optimizer
+    acquired its trials with, and the parameter that sets the amount of data, with
+    which the candidates of each cost are drawn on that cost. `None` is the default of
+    the predictor.
+    """
+
+    seed: int = 0
+    prior_mean: str | None = None
+    kernel: str | None = None
+    data_parameter_name: str | None = None
+
+    def kwargs(self) -> dict[str, Any]:
+        """The settings that are given, as arguments of `fit_and_predict()`."""
+        return {name: value for name, value in asdict(self).items() if value is not None}
 
 
 def _law(predictor: str, cost: str, estimators: Estimators | None) -> str:
@@ -185,12 +206,15 @@ def predict_over(
     targets: Sequence[Target],
     space: SearchSpace | None = None,
     estimators: Estimators | None = None,
+    gp_settings: GPSettings | None = None,
 ) -> pd.DataFrame:
     """What the scaling law `law`, fitted on `metric` over `cost` of `runs`, predicts
-    for `targets` at each of `costs`: the metric, the model size and data, and with
-    the search space `space` the config. What it cannot predict is left out.
+    for `targets` at each of `costs`: the metric, with the bounds of its 95% interval
+    as `<metric>_lower` and `<metric>_upper` if the law has them, the model size and
+    data, and with the search space `space` the config. What it cannot predict is left
+    out.
     `estimators` are the parameter count and cost of a config, which the GP posterior
-    needs.
+    needs, and `gp_settings` how `scalefm.predict()` fits it.
 
     Over the inference cost, the data is the most any run used, since more data does
     not make a model more expensive to run.
@@ -202,38 +226,73 @@ def predict_over(
     )
     names = [] if space is None else list(space.searchables)
     configs = runs.reindex(columns=names).to_dict("records")
-    predicted = pd.DataFrame({cost: costs})
-    for target in targets:
+
+    def predict(group: list[Target]) -> list[Prediction] | None:
         try:
-            predictions = fit_and_predict(
+            return fit_and_predict(
                 get_predictor_type(law),
                 [float(c) for c in costs],
-                targets=[target],
+                targets=group,
                 rows=rows,
                 configs=configs,
                 space=space,
                 params_estimator=None if estimators is None else estimators.params,
                 cost_estimator=None if estimators is None else estimators.cost,
+                **({} if gp_settings is None else gp_settings.kwargs()),
             )
         except Exception as e:  # noqa: BLE001
             logger.debug(f"Could not fit '{law}' on {metric} over {cost}: {e}")
-            continue
-        if target == Target.LOSS:
-            predicted[metric] = [p.loss for p in predictions]
-        elif target == Target.COARSE:
-            predicted["n_params"] = [p.n_params for p in predictions]
-            predicted["n_data"] = [p.n_data for p in predictions]
-            if cost != "cost":
-                predicted["n_data"] = runs["n_data"].max()
-        else:
-            for name in names:
-                predicted[name] = [p.config[name] for p in predictions]  # type: ignore[index]
-                if law == "power_law":
-                    predicted[f"{name}_fit"] = [
-                        p.info[target]["fitted_config"][name]  # type: ignore[index]
-                        for p in predictions
-                    ]
+            return None
+
+    by_target: dict[Target, list[Prediction]] = {}
+    # One GP answers every target, so it is fitted and searched once for all of them,
+    # and for each alone only if one of them can't be predicted
+    together = predict(list(targets)) if law == "gp_posterior" else None
+    for target in targets:
+        predictions = together if together is not None else predict([target])
+        if predictions is not None:
+            by_target[target] = predictions
+
+    predicted = pd.DataFrame({cost: costs})
+    for target, predictions in by_target.items():
+        columns = _columns(target, predictions, metric, names, law)
+        if target == Target.COARSE and cost != "cost":
+            columns["n_data"] = [runs["n_data"].max()] * len(predictions)
+        for column, values in columns.items():
+            predicted[column] = values
     return predicted
+
+
+def _columns(
+    target: Target, predictions: list[Prediction], metric: str, names: list[str], law: str
+) -> dict[str, list]:
+    """The columns of `predict_over` that `predictions` of `target` fill: the metric
+    and the bounds of its interval, the model size and data, or the parameters `names`
+    of the config, with the fit of the power law `law` before rounding.
+    """
+    from scalefm.prediction import Target
+
+    if target == Target.LOSS:
+        columns: dict[str, list] = {metric: [p.loss for p in predictions]}
+        if any(p.loss_interval is not None for p in predictions):
+            intervals = [p.loss_interval or (np.nan, np.nan) for p in predictions]
+            columns[f"{metric}_lower"] = [lower for lower, _ in intervals]
+            columns[f"{metric}_upper"] = [upper for _, upper in intervals]
+        return columns
+    if target == Target.COARSE:
+        return {
+            "n_params": [p.n_params for p in predictions],
+            "n_data": [p.n_data for p in predictions],
+        }
+    columns = {}
+    for name in names:
+        columns[name] = [p.config[name] for p in predictions]  # type: ignore[index]
+        if law == "power_law":
+            columns[f"{name}_fit"] = [
+                p.info[target]["fitted_config"][name]  # type: ignore[index]
+                for p in predictions
+            ]
+    return columns
 
 
 def _draw_fit(
@@ -250,7 +309,9 @@ def _draw_fit(
     it is drawn there, its predictions at the target costs, and the extrapolation
     region shaded from `extrapolation_start`, the largest run by default. A
     prediction rounded to the search space is joined to the fit by a thin line, or
-    with `rounded` the fit is drawn rounded too.
+    with `rounded` the fit is drawn rounded too. The 95% interval of the fit, if it
+    has the `<column>_lower` and `<column>_upper` bounds, is a band around it and a bar
+    through each prediction.
     """
     line = fit[~fit["target"]]
     inside = line[line[cost] <= largest_run]
@@ -259,6 +320,20 @@ def _draw_fit(
     y = f"{column}_fit" if f"{column}_fit" in fit else column
     if rounded and y != column:
         y, label = column, f"rounded {label}"
+    lower, upper = f"{column}_lower", f"{column}_upper"
+    if lower in fit and upper in fit:
+        band = line.dropna(subset=[lower, upper])
+        ax.fill_between(
+            band[cost],
+            band[lower],
+            band[upper],
+            color=INK,
+            alpha=BAND_ALPHA,
+            linewidth=0,
+            zorder=1,
+            label="95% interval",
+        )
+        ax.vlines(targets[cost], targets[lower], targets[upper], color=INK, linewidth=1.5)
     ax.plot(inside[cost], inside[y], color=INK, linewidth=2, label=label)
     if len(beyond) > 1:
         ax.plot(beyond[cost], beyond[y], color=INK, linewidth=2, linestyle=(0, (4, 3)))
@@ -466,11 +541,18 @@ def _pareto(
 
 
 def _predictions(fit: pd.DataFrame, metric: str, cost: str) -> pd.DataFrame:
-    """What the fit predicts at the target costs."""
+    """What the fit predicts at the target costs, with the bounds of its interval."""
     fitted = [column for column in fit if column.endswith("_fit")]
     table = fit[fit["target"]].drop(columns=["target", *fitted])
     table[metric] = _own_units(metric, table[metric])
-    return table.rename(columns={cost: f"target_{cost}", metric: _name(metric)})
+    columns = {cost: f"target_{cost}", metric: _name(metric)}
+    lower, upper = f"{metric}_lower", f"{metric}_upper"
+    if lower in table and upper in table:
+        # A flipped metric swaps its bounds
+        bounds = _own_units(metric, table[lower]), _own_units(metric, table[upper])
+        table[lower], table[upper] = np.fmin(*bounds), np.fmax(*bounds)
+        columns |= {lower: f"{_name(metric)}_lower", upper: f"{_name(metric)}_upper"}
+    return table.rename(columns=columns)
 
 
 def plot_scaling(
@@ -481,6 +563,7 @@ def plot_scaling(
     estimators: Estimators | None = None,
     rounded_fit: bool = False,  # noqa: FBT001, FBT002
     max_cost_per_config: float | None = None,
+    gp_settings: GPSettings | None = None,
 ) -> list[Artifact]:
     """The scaling plots and predictions of the loss and of each downstream metric,
     over the cost and, if reported, the inference cost, if any successful run reports
@@ -493,8 +576,9 @@ def plot_scaling(
     over the inference cost a power law, each for what it can predict. They are
     extended to `targets`, the target costs by cost, `DEFAULT_TARGETS` times the
     largest cost of the runs by default. The GP posterior needs the cost estimator of
-    `estimators`, without it the fit is a power law. With `rounded_fit`, the power-law
-    fits of the parameters are drawn rounded to the search space.
+    `estimators`, without it the fit is a power law, and is fitted as `gp_settings`
+    say. With `rounded_fit`, the power-law fits of the parameters are drawn rounded to
+    the search space.
     """
     from scalefm.prediction import Target, get_predictor_type
 
@@ -528,15 +612,19 @@ def plot_scaling(
             # The fit is drawn from the first run it fits, past any plateau
             start = fitted.min() if not fitted.empty else runs[cost].min()
             provides = [t for t in Target if t in get_predictor_type(law).provides]
-            if law == "gp_posterior":
-                # Each GP point is its own search over configs, so the curve beyond
-                # the runs would be noise, not a trend: draw it over the runs only.
-                num, end = NUM_GP_FIT_POINTS, runs[cost].max()
-            else:
-                num, end = NUM_FIT_POINTS, max(target_costs)
-            xs = list(np.geomspace(start, end, num))
+            # Each GP point is its own search over configs, so it has fewer
+            num = NUM_GP_FIT_POINTS if law == "gp_posterior" else NUM_FIT_POINTS
+            xs = list(np.geomspace(start, max(target_costs), num))
             fit = predict_over(
-                runs, metric, cost, law, xs + target_costs, provides, space, estimators
+                runs,
+                metric,
+                cost,
+                law,
+                xs + target_costs,
+                provides,
+                space,
+                estimators,
+                gp_settings,
             )
             fit["target"] = [False] * len(xs) + [True] * len(target_costs)
             label = f"{law} fit"
@@ -657,11 +745,13 @@ def plot_convergence(
     targets: Mapping[str, Sequence[float]] | None = None,
     space: SearchSpace | None = None,
     estimators: Estimators | None = None,
+    gp_settings: GPSettings | None = None,
 ) -> list[Artifact]:
     """For the loss and each downstream metric, over each cost, the prediction at the
     target costs as the runs finished, refitted at most 20 times, to see whether it has
     settled. Saved to `convergence/`, with the fits of `plot_scaling`, for which the
-    GP posterior needs `space` and the cost estimator of `estimators`.
+    GP posterior needs `space` and the cost estimator of `estimators`, and is fitted as
+    `gp_settings` say.
     """
     from scalefm.prediction import Target
 
@@ -690,6 +780,7 @@ def plot_convergence(
                     [Target.LOSS],
                     space,
                     estimators,
+                    gp_settings,
                 )
                 if metric in fit:
                     fit["cost_spent"] = table["cost"].iloc[:n].sum()

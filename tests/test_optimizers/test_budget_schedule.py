@@ -6,6 +6,7 @@ import time
 
 import pytest
 import torch
+from botorch.acquisition.joint_entropy_search import qJointEntropySearch
 from botorch.models import SingleTaskGP
 from gpytorch.means import ZeroMean
 
@@ -14,6 +15,8 @@ from scalefm.optimizers import bayesian_optimization as bo_module
 from scalefm.optimizers.acquisition import information_theoretic
 from scalefm.optimizers.acquisition.information_theoretic import (
     CostWeightedModifiedJES,
+    CostWeightedModifiedMES,
+    MinimizingJointEntropySearch,
 )
 from scalefm.optimizers.algorithms import bayesian_optimization
 from scalefm.optimizers.models.gp import LogCost, PowerLawMean
@@ -72,6 +75,8 @@ def _optimizer(schedule: str, *, max_cost: float | None = 1e6, **kwargs):
         num_restarts=2,
         n_initial_start_points=32,
         budget_schedule=schedule,
+        # The GP path every round, unless a test asks for random configs
+        epsilon=kwargs.pop("epsilon", 0.0),
         **kwargs,
     )
     optimizer.set_cost_estimator(_cost, max_cost_per_config=max_cost)
@@ -158,6 +163,27 @@ def test_sampled_configs_stay_under_the_schedule_cap(schedule: str) -> None:
         trials[sampled.id] = _trial(sampled)
 
 
+def test_random_configs_stay_under_the_schedule_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def no_gp(*args, **kwargs):
+        raise AssertionError("The GP is fitted although every config is random")
+
+    monkeypatch.setattr(bo_module, "fit_and_acquire_from_gp", no_gp)
+    torch.manual_seed(0)
+    optimizer = _optimizer("left_budget_contraction", max_cost=1e4, epsilon=1.0)
+    budget_info = BudgetInfo(worker_cost_to_spend=8e4)
+    trials: dict[str, Trial] = {}
+    for _ in range(8):
+        spent = sum(_cost(**t.config) for t in trials.values())
+        cap = optimizer._schedule_cap(
+            spent, 8e4, is_initial_design=len(trials) < optimizer.n_initial_design
+        )
+        sampled = optimizer(trials, budget_info)
+        assert _cost(**sampled.config) <= cap
+        trials[sampled.id] = _trial(sampled)
+
+
 def test_infeasible_level_moves_to_the_next() -> None:
     torch.manual_seed(0)
     # The initial design configs may cost 400 / 4 = 100, but all cost at least 121
@@ -180,11 +206,15 @@ def test_schedule_needs_a_budget() -> None:
         optimizer({}, BudgetInfo())
 
 
-def _run_modified_jes(schedule: str, n_trials: int = 5) -> None:
+def _run_modified_jes(schedule: str, n_trials: int = 5, **kwargs) -> None:
     torch.manual_seed(0)
     # The target 1e5 lies 10x beyond the max cost per config
     optimizer = _optimizer(
-        schedule, max_cost=1e4, acquisition_func_type="IT-SCAN-JES", target_cost=1e5
+        schedule,
+        max_cost=1e4,
+        acquisition_func_type="IT-SCAN-JES",
+        target_cost=1e5,
+        **kwargs,
     )
     budget_info = BudgetInfo(worker_cost_to_spend=1e5)
     trials: dict[str, Trial] = {}
@@ -216,6 +246,35 @@ def test_modified_jes_samples_the_optima_at_the_target_beyond_the_cap(
     assert "target FLOPs" not in caplog.text
 
 
+def test_global_optima_are_sampled_over_the_whole_space(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    candidate_sets: list[torch.Tensor] = []
+    sample_optima = bo_module._sample_optima
+
+    def spy(gp, candidate_set, num_optima):
+        candidate_sets.append(candidate_set)
+        return sample_optima(gp, candidate_set, num_optima)
+
+    monkeypatch.setattr(bo_module, "_sample_optima", spy)
+    _run_modified_jes("left_budget_contraction", global_optima=True)
+
+    assert candidate_sets
+    log_cost = LogCost(ConfigEncoder.from_parameters(_space().searchables), _cost)
+    for candidate_set in candidate_sets:
+        log10_costs = log_cost.evaluate(candidate_set)
+        # The space spans 1 to 1e6: the candidates reach far below and above 1e5
+        assert log10_costs.min() < 3.0
+        assert ((log10_costs - 5.0).abs() >= math.log10(1.5)).any()
+
+
+def test_global_optima_need_a_scan_acquisition() -> None:
+    with pytest.raises(ValueError, match="global_optima"):
+        _optimizer(
+            "left_budget_contraction", acquisition_func_type="IT-JES", global_optima=True
+        )
+
+
 @pytest.mark.parametrize("schedule", ["space_expansion", "left_budget_contraction"])
 def test_modified_jes_cost_term_spans_the_cheapest_config_to_the_max_cost(
     schedule: str, monkeypatch: pytest.MonkeyPatch
@@ -233,6 +292,90 @@ def test_modified_jes_cost_term_spans_the_cheapest_config_to_the_max_cost(
     # The cheapest config costs 1 * 1, not the cap of the initial design configs
     assert bounds
     assert all(b == pytest.approx((0.0, 4.0)) for b in bounds)
+
+
+@pytest.mark.parametrize("cost_weighted", [True, False])
+def test_modified_jes_weighs_by_the_cost_only_when_cost_weighted(
+    cost_weighted: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log_costs: list[LogCost | None] = []
+
+    class Spy(CostWeightedModifiedJES):
+        def __init__(self, *args, log_cost: LogCost | None, **kwargs):
+            log_costs.append(log_cost)
+            super().__init__(*args, log_cost=log_cost, **kwargs)
+
+    monkeypatch.setattr(information_theoretic, "CostWeightedModifiedJES", Spy)
+    torch.manual_seed(0)
+    optimizer = _optimizer(
+        "left_budget_contraction",
+        max_cost=1e4,
+        acquisition_func_type="IT-SCAN-JES",
+        target_cost=1e5,
+        cost_weighted=cost_weighted,
+    )
+    assert optimizer.cost_weighted is cost_weighted
+    budget_info = BudgetInfo(worker_cost_to_spend=1e5)
+    trials: dict[str, Trial] = {}
+    for _ in range(5):
+        sampled = optimizer(trials, budget_info)
+        trials[sampled.id] = _trial(sampled)
+        # The budget schedule still caps the configs without the cost weighting
+        assert _cost(**sampled.config) <= 1e4
+
+    assert log_costs
+    if cost_weighted:
+        assert all(isinstance(log_cost, LogCost) for log_cost in log_costs)
+    else:
+        assert all(log_cost is None for log_cost in log_costs)
+
+
+@pytest.mark.parametrize("cost_weighted", [True, False])
+def test_modified_mes_samples_the_min_values_at_the_target(
+    cost_weighted: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    acquisitions: list[CostWeightedModifiedMES] = []
+
+    class Spy(CostWeightedModifiedMES):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            acquisitions.append(self)
+
+    monkeypatch.setattr(information_theoretic, "CostWeightedModifiedMES", Spy)
+    torch.manual_seed(0)
+    # The target 1e5 lies 10x beyond the max cost per config
+    optimizer = _optimizer(
+        "left_budget_contraction",
+        max_cost=1e4,
+        acquisition_func_type="IT-SCAN-MES",
+        target_cost=1e5,
+        cost_weighted=cost_weighted,
+    )
+    budget_info = BudgetInfo(worker_cost_to_spend=1e5)
+    trials: dict[str, Trial] = {}
+    for _ in range(5):
+        sampled = optimizer(trials, budget_info)
+        trials[sampled.id] = _trial(sampled)
+        assert _cost(**sampled.config) <= 1e4
+
+    assert acquisitions
+    log_cost = LogCost(ConfigEncoder.from_parameters(_space().searchables), _cost)
+    for acquisition in acquisitions:
+        # The minimum values are sampled near the target only, botorch's GIBBON does
+        # not add the training inputs, which cost at most 1e4, to its candidates
+        candidate_set = acquisition.gibbon.candidate_set
+        distance = (log_cost.evaluate(candidate_set) - 5.0).abs()
+        assert (distance < math.log10(1.5)).all()
+        assert isinstance(acquisition.log_cost, LogCost) is cost_weighted
+        assert acquisition.c_min_log == pytest.approx(0.0)
+        assert acquisition.c_max_log == pytest.approx(4.0)
+
+
+def test_turning_off_the_cost_weighting_needs_the_modified_jes() -> None:
+    with pytest.raises(ValueError, match="cost_weighted"):
+        _optimizer(
+            "left_budget_contraction", acquisition_func_type="EI", cost_weighted=False
+        )
 
 
 @pytest.mark.parametrize("max_cost", [1e3, None])
@@ -284,26 +427,140 @@ def test_acquisition_is_optimized_a_margin_below_the_cap(
         assert torch.allclose(constraint(x).reshape(-1), expected.to(torch.float64))
 
 
-def test_modified_jes_divides_by_the_normalized_exact_cost() -> None:
+@pytest.mark.parametrize("acquisition", ["IT-SCAN-JES", "IT-SCAN-MES"])
+def test_scan_acquisitions_divide_by_the_normalized_exact_cost(
+    acquisition: str,
+) -> None:
     torch.manual_seed(0)
     encoder = ConfigEncoder.from_parameters(_space().searchables)
     x = torch.rand(8, 3, dtype=torch.float64)
     y = torch.rand(8, 1, dtype=torch.float64)
     gp = SingleTaskGP(x, y)
-    gp.posterior(x)  # Fantasizing needs the caches of a prediction
-    optima = {"optimal_inputs": x[:2], "optimal_outputs": y[:2] - 1}
     log_cost = LogCost(encoder, _cost)
-    weighted = CostWeightedModifiedJES(
-        gp, **optima, log_cost=log_cost, c_min_log=0.0, c_max_log=6.0
-    )
-    unweighted = CostWeightedModifiedJES(
-        gp, **optima, log_cost=None, c_min_log=0.0, c_max_log=6.0
-    )
 
+    def make(weighting: LogCost | None):
+        # The same Monte Carlo samples (JES), respectively minimum values (MES)
+        torch.manual_seed(1)
+        bounds = {"log_cost": weighting, "c_min_log": 0.0, "c_max_log": 6.0}
+        if acquisition == "IT-SCAN-JES":
+            return CostWeightedModifiedJES(gp, x[:2], y[:2] - 1, **bounds)
+        return CostWeightedModifiedMES(gp, x, **bounds)
+
+    weighted, unweighted = make(log_cost), make(None)
     X = torch.rand(5, 1, 3, dtype=torch.float64)
-    c_norm = (log_cost.evaluate(X[:, 0]) / 6.0).clamp(min=1e-4)
+    # The default offset of 1 decade above C_min, over the span of 6 decades
+    c_norm = (log_cost.evaluate(X[:, 0]).clamp(min=0.0) + 1.0) / (6.0 + 1.0)
     with torch.no_grad():
         assert torch.allclose(weighted(X), unweighted(X) / c_norm)
+
+
+class _FixedLogCost:
+    """A `LogCost` with fixed `log10` costs, one per config of the batch."""
+
+    def __init__(self, log_costs: list[float]) -> None:
+        self.log_costs = torch.tensor(log_costs, dtype=torch.float64)
+
+    def evaluate(self, x: torch.Tensor) -> torch.Tensor:
+        return self.log_costs[: len(x)]
+
+
+def test_cost_weight_is_finite_at_the_cheapest_config() -> None:
+    X = torch.zeros(3, 1, 3, dtype=torch.float64)
+    # Below C_min (estimated too high), at C_min and at C_max of 6 decades above it
+    log_cost = _FixedLogCost([-1.0, 0.0, 6.0])
+    c_norm = information_theoretic._normalized_log_cost(X, log_cost, 0.0, 6.0, 1.0)  # type: ignore[arg-type]
+
+    # The cheapest config weighs 1 + span / offset = 7 times one at C_max, not 1 / eps
+    expected = torch.tensor([7.0, 7.0, 1.0], dtype=torch.float64)
+    assert torch.allclose(1 / c_norm, expected)
+
+
+@pytest.mark.parametrize("cost_offset", [0.0, -1.0])
+def test_cost_offset_must_be_positive(cost_offset: float) -> None:
+    with pytest.raises(ValueError, match="cost_offset"):
+        _optimizer(
+            "left_budget_contraction",
+            acquisition_func_type="IT-SCAN-JES",
+            target_cost=1e5,
+            cost_offset=cost_offset,
+        )
+
+
+def test_cost_offset_reaches_the_modified_jes(monkeypatch: pytest.MonkeyPatch) -> None:
+    offsets: list[float] = []
+
+    class Spy(CostWeightedModifiedJES):
+        def __init__(self, *args, cost_offset: float, **kwargs):
+            offsets.append(cost_offset)
+            super().__init__(*args, cost_offset=cost_offset, **kwargs)
+
+    monkeypatch.setattr(information_theoretic, "CostWeightedModifiedJES", Spy)
+    torch.manual_seed(0)
+    optimizer = _optimizer(
+        "left_budget_contraction",
+        max_cost=1e4,
+        acquisition_func_type="IT-SCAN-JES",
+        target_cost=1e5,
+        cost_offset=0.5,
+    )
+    budget_info = BudgetInfo(worker_cost_to_spend=1e5)
+    trials: dict[str, Trial] = {}
+    for _ in range(5):
+        sampled = optimizer(trials, budget_info)
+        trials[sampled.id] = _trial(sampled)
+
+    assert offsets
+    assert all(offset == 0.5 for offset in offsets)
+
+
+@pytest.mark.parametrize(
+    ("estimation_type", "num_samples", "atol"),
+    # The Monte Carlo samples of the two differ in sign, so MC only agrees closely
+    [("LB", 64, 1e-10), ("MC", 4096, 5e-3)],
+)
+def test_minimizing_jes_mirrors_maximizing_jes(
+    estimation_type: str, num_samples: int, atol: float
+) -> None:
+    torch.manual_seed(0)
+    x = torch.rand(12, 1, dtype=torch.float64)
+    # Positive like losses: botorch's `maximize=False` is off by 2 mu / sigma there
+    y = torch.sin(6 * x) + 2.0
+    y_var = torch.full_like(y, 1e-3)
+    # Unfitted, so the GP of -f is exactly the mirror image of the GP of f
+    gp, gp_of_minus_f = SingleTaskGP(x, y, y_var), SingleTaskGP(x, -y, y_var)
+    optimal_inputs = torch.tensor([[0.78], [0.80], [0.76], [0.79]], dtype=torch.float64)
+    optimal_outputs = torch.tensor([[1.02], [1.0], [1.05], [1.01]], dtype=torch.float64)
+    kwargs = {"estimation_type": estimation_type, "num_samples": num_samples}
+    minimizing = MinimizingJointEntropySearch(
+        gp, optimal_inputs, optimal_outputs, **kwargs
+    )
+    maximizing = qJointEntropySearch(
+        gp_of_minus_f, optimal_inputs, -optimal_outputs, maximize=True, **kwargs
+    )
+
+    X = torch.linspace(0, 1, 6, dtype=torch.float64).view(-1, 1, 1)
+    with torch.no_grad():
+        assert torch.allclose(minimizing(X), maximizing(X), atol=atol)
+
+
+def test_modified_jes_depends_on_the_optimal_values() -> None:
+    torch.manual_seed(0)
+    x = torch.rand(8, 3, dtype=torch.float64)
+    y = torch.rand(8, 1, dtype=torch.float64)
+    gp = SingleTaskGP(x, y)
+    X = torch.rand(16, 1, 3, dtype=torch.float64)
+
+    values = []
+    for shift in (0.0, 0.5):
+        torch.manual_seed(1)
+        acquisition = CostWeightedModifiedJES(
+            gp, x[:2], y[:2] - 1 + shift, log_cost=None, c_min_log=0.0, c_max_log=6.0
+        )
+        with torch.no_grad():
+            values.append(acquisition(X))
+
+    # The JES truncates at y*, unlike a variance reduction at the optima alone
+    assert not torch.allclose(values[0], values[1])
 
 
 @pytest.mark.parametrize(
@@ -340,7 +597,12 @@ def test_prior_mean_keeps_the_schedule(
 
 
 @pytest.mark.parametrize(
-    ("acquisition", "predictor"), [("EI", "power_law"), ("IT-SCAN-JES", "gp_posterior")]
+    ("acquisition", "predictor"),
+    [
+        ("EI", "power_law"),
+        ("IT-SCAN-JES", "gp_posterior"),
+        ("IT-SCAN-MES", "gp_posterior"),
+    ],
 )
 def test_scan_predicts_with_its_gp(acquisition: str, predictor: str) -> None:
     from scalefm.optimizers import _make_info
