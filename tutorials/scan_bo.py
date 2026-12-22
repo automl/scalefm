@@ -183,8 +183,9 @@ print(f"{len(full)} runs, {full['cost'].sum():.2e} FLOPs,"
     cache_dir=SCAN_BO / "gp_cache",
 )
 lower, upper = prediction.loss_interval
-print(f"C={TARGET:.1e}: loss {prediction.loss:.3f} (95% interval {lower:.3f} to"
-      f" {upper:.3f}), N*={prediction.n_params:.2e}, D*={prediction.n_data:.2e}")
+print(f"C={TARGET:.1e}: predicted loss {prediction.loss:.3f} (95% interval"
+      f" {lower:.3f} to {upper:.3f}), N*={prediction.n_params:.2e},"
+      f" D*={prediction.n_data:.2e}")
 print("config:", prediction.config)
 
 # In the loss plot, the fit is solid over the runs and dashed beyond the largest one. The
