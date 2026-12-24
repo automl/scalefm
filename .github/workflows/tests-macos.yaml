@@ -1,0 +1,30 @@
+name: tests-macos
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 2 * * *'
+
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        python-version: ['3.11', '3.12', '3.13', '3.14']
+
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: install the latest version uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          version: latest
+          enable-cache: true
+          prune-cache: true
+          cache-dependency-glob: "**/pyproject.toml"
+      - name: run tests
+        run: uv run --all-extras --all-groups pytest -m ""
