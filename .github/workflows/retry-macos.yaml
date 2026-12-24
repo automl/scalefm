@@ -1,0 +1,47 @@
+name: retry-macos
+# Reruns tests-macos if GitHub had no free macOS runner: once right away,
+# then three times a night for the open PRs. Real test failures are not rerun
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: [tests-macos]
+    types: [completed]
+  schedule:
+    - cron: '23 0,2,4 * * *'
+
+jobs:
+  retry:
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion != 'success' && github.event.workflow_run.run_attempt == 1)
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      checks: read
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+    steps:
+      - name: rerun the jobs that got no runner
+        run: |
+          runs="$RUN_ID"
+          if [ -z "$runs" ]; then
+            # At night: the latest macOS run of each open PR, if it failed
+            for sha in $(gh pr list --limit 100 --json headRefOid --jq '.[].headRefOid'); do
+              runs="$runs $(gh run list --workflow tests-macos.yaml --commit "$sha" --limit 1 \
+                --json databaseId,status,conclusion \
+                --jq '.[] | select(.status == "completed" and .conclusion != "success") | .databaseId')"
+            done
+          fi
+
+          for run in $runs; do
+            for job in $(gh api "repos/$GH_REPO/actions/runs/$run/jobs" --jq '.jobs[] | select(.conclusion != "success") | .id'); do
+              if gh api "repos/$GH_REPO/check-runs/$job/annotations" --jq '.[].message' | grep -q "not acquired by Runner"; then
+                echo "Run $run got no macOS runner, rerunning its failed jobs"
+                gh run rerun "$run" --failed || echo "Could not rerun $run"
+                break
+              fi
+            done
+          done
