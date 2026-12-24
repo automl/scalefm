@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
-- The macOS tests run one Python version at a time, and are retried if GitHub has no free macOS runner.
+- The macOS tests run one Python version at a time.
 
 ## [0.3.0] - 2026-11-26
 

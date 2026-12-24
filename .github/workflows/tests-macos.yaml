@@ -1,5 +1,5 @@
 name: tests-macos
-# One job at a time, as GitHub is often short of macOS runners. See retry-macos.yaml
+# One job at a time, as GitHub is often short of macOS runners
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
