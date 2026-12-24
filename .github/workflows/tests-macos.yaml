@@ -1,5 +1,5 @@
 name: tests-macos
-# One job at a time, as GitHub is often short of macOS runners
+# All Python versions in one job, as GitHub is often short of macOS runners
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -14,23 +14,25 @@ on:
 
 jobs:
   tests:
-    name: tests (${{ matrix.python-version }}, macos-latest)
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        python-version: ['3.11', '3.12', '3.13', '3.14']
-
+    name: tests (macos-latest)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
       - name: install the latest version uv
         uses: astral-sh/setup-uv@v5
         with:
-          python-version: ${{ matrix.python-version }}
           version: latest
           enable-cache: true
           prune-cache: true
           cache-dependency-glob: "**/pyproject.toml"
-      - name: run tests
-        run: uv run --all-extras --all-groups pytest -m ""
+      - name: run tests (3.11)
+        run: uv run --python 3.11 --all-extras --all-groups pytest -m ""
+      - name: run tests (3.12)
+        if: ${{ !cancelled() }}
+        run: uv run --python 3.12 --all-extras --all-groups pytest -m ""
+      - name: run tests (3.13)
+        if: ${{ !cancelled() }}
+        run: uv run --python 3.13 --all-extras --all-groups pytest -m ""
+      - name: run tests (3.14)
+        if: ${{ !cancelled() }}
+        run: uv run --python 3.14 --all-extras --all-groups pytest -m ""
