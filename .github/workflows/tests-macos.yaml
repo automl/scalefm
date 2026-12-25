@@ -1,0 +1,32 @@
+name: tests-macos
+# Only started by hand for now, as GitHub is short of macOS runners
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+on:
+  workflow_dispatch:
+
+jobs:
+  tests:
+    name: tests (macos-latest)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: install the latest version uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: latest
+          enable-cache: true
+          prune-cache: true
+          cache-dependency-glob: "**/pyproject.toml"
+      - name: run tests (3.11)
+        run: uv run --python 3.11 --all-extras --all-groups pytest -m ""
+      - name: run tests (3.12)
+        if: ${{ !cancelled() }}
+        run: uv run --python 3.12 --all-extras --all-groups pytest -m ""
+      - name: run tests (3.13)
+        if: ${{ !cancelled() }}
+        run: uv run --python 3.13 --all-extras --all-groups pytest -m ""
+      - name: run tests (3.14)
+        if: ${{ !cancelled() }}
+        run: uv run --python 3.14 --all-extras --all-groups pytest -m ""
